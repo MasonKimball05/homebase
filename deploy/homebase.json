@@ -126,6 +126,38 @@
       }
     },
     {
+      "name": "holotable",
+      "title": "Holotable (SWGOH)",
+      "dir": "C:\\Users\\Admin\\projects\\holotable",
+      "command": "C:\\Users\\Admin\\projects\\holotable\\.venv\\Scripts\\python.exe",
+      "args": ["app.py"],
+      "env": {"PYTHONUTF8": "1", "PYTHONUNBUFFERED": "1"},
+      "env_file": "C:\\Users\\Admin\\apps\\holotable\\holotable.env",
+      "url": "http://arkans-pc1:5055/",
+      "health": "http://arkans-pc1:5055/manifest.webmanifest",
+      "autostart": true,
+      "restart_when_unhealthy": true,
+      "source": {
+        "repo_dir": "C:\\Users\\Admin\\projects\\holotable",
+        "build": ["C:\\Users\\Admin\\projects\\holotable\\.venv\\Scripts\\python.exe", "-m", "pip", "install", "-q", "-r", "requirements.txt"]
+      }
+    },
+    {
+      "name": "tally-web",
+      "title": "Tally (budget)",
+      "dir": "C:\\Users\\Admin\\apps\\tally-web",
+      "command": "tally-web.exe",
+      "args": ["-addr", "100.93.232.0:8099", "-data", "C:\\Users\\Admin\\apps\\tally-web\\data"],
+      "url": "http://arkans-pc1:8099/",
+      "health": "http://100.93.232.0:8099/healthz",
+      "autostart": true,
+      "restart_when_unhealthy": true,
+      "source": {
+        "repo_dir": "C:\\Users\\Admin\\projects\\tally",
+        "build": ["go", "build", "-C", "web", "-trimpath", "-o", "C:\\Users\\Admin\\apps\\tally-web\\tally-web.exe", "."]
+      }
+    },
+    {
       "name": "ollama",
       "title": "Ollama (Qwen and other local models)",
       "dir": "C:\\Users\\Admin\\AppData\\Local\\Programs\\Ollama",
