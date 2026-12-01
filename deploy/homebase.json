@@ -126,17 +126,31 @@
       }
     },
     {
+      "name": "comlink",
+      "title": "Comlink (SWGOH data)",
+      "dir": "C:\\Windows\\System32",
+      "command": "C:\\Windows\\System32\\wsl.exe",
+      "args": ["-d", "Ubuntu-24.04", "-u", "comlink", "--cd", "/", "--exec", "/opt/comlink/run.sh"],
+      "env": { "WSL_UTF8": "1" },
+      "health": "http://127.0.0.1:3200/livez",
+      "autostart": true,
+      "restart": "always",
+      "restart_when_unhealthy": true,
+      "unhealthy_after": 40
+    },
+    {
       "name": "holotable",
       "title": "Holotable (SWGOH)",
       "dir": "C:\\Users\\Admin\\projects\\holotable",
       "command": "C:\\Users\\Admin\\projects\\holotable\\.venv\\Scripts\\python.exe",
-      "args": ["app.py"],
+      "args": ["C:\\Users\\Admin\\apps\\holotable\\start.py"],
       "env": {"PYTHONUTF8": "1", "PYTHONUNBUFFERED": "1"},
       "env_file": "C:\\Users\\Admin\\apps\\holotable\\holotable.env",
       "url": "http://arkans-pc1:5055/",
       "health": "http://arkans-pc1:5055/manifest.webmanifest",
       "autostart": true,
       "restart_when_unhealthy": true,
+      "unhealthy_after": 40,
       "source": {
         "repo_dir": "C:\\Users\\Admin\\projects\\holotable",
         "build": ["C:\\Users\\Admin\\projects\\holotable\\.venv\\Scripts\\python.exe", "-m", "pip", "install", "-q", "-r", "requirements.txt"]
