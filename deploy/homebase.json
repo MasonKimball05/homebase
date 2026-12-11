@@ -157,6 +157,18 @@
       }
     },
     {
+      "name": "holobot",
+      "title": "Holotable Discord bot",
+      "dir": "C:\\Users\\Admin\\projects\\holotable\\discord-bot",
+      "command": "C:\\Users\\Admin\\projects\\holotable\\discord-bot\\target\\release\\holobot.exe",
+      "env_file": "C:\\Users\\Admin\\apps\\holobot\\holobot.env",
+      "autostart": true,
+      "source": {
+        "repo_dir": "C:\\Users\\Admin\\projects\\holotable",
+        "build": ["C:\\Users\\Admin\\.cargo\\bin\\cargo.exe", "build", "--release", "--manifest-path", "discord-bot\\Cargo.toml", "--target-dir", "discord-bot\\target"]
+      }
+    },
+    {
       "name": "tally-web",
       "title": "Tally (budget)",
       "dir": "C:\\Users\\Admin\\apps\\tally-web",
