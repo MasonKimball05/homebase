@@ -180,7 +180,7 @@ func (b *Browser) run(ctx context.Context, p Project, action, arg string) (strin
 
 	case "push":
 		if st.upstream == "" {
-			return "", "", fmt.Errorf("%s doesn't track a remote branch yet. Push it once from Loom (or `git push -u origin %s` on the desktop) to set that up", st.branch, st.branch)
+			return "", "", fmt.Errorf("%s doesn't track a remote branch yet. Push it once from Loom (or `git push -u origin %s` on the host) to set that up", st.branch, st.branch)
 		}
 		if st.gone {
 			return "", "", fmt.Errorf("the remote branch %s was deleted; push from Loom to decide where it should go", st.upstream)
@@ -194,7 +194,7 @@ func (b *Browser) run(ctx context.Context, p Project, action, arg string) (strin
 				return "", out, errors.New("push rejected: the remote has commits this copy doesn't. Pull first")
 			}
 			if strings.Contains(out, "Authentication failed") || strings.Contains(out, "could not read Username") || strings.Contains(out, "Permission denied") {
-				return "", out, errors.New("push failed: git on the desktop has no saved login for this remote. Push once by hand on the desktop so it's remembered")
+				return "", out, errors.New("push failed: git on the host has no saved login for this remote. Push once by hand on the host so it's remembered")
 			}
 			return "", out, fmt.Errorf("push failed: %s", firstLine(out, err))
 		}
@@ -218,7 +218,7 @@ func (b *Browser) run(ctx context.Context, p Project, action, arg string) (strin
 		}
 		if len(secrets) > 0 {
 			sort.Strings(secrets)
-			return "", "", fmt.Errorf("not committing: these look like they hold secrets: %s. Add them to .gitignore, or commit on the desktop if they're really meant to be shared", strings.Join(secrets, ", "))
+			return "", "", fmt.Errorf("not committing: these look like they hold secrets: %s. Add them to .gitignore, or commit on the host if they're really meant to be shared", strings.Join(secrets, ", "))
 		}
 		if out, err := git("add", "-A"); err != nil {
 			return "", out, fmt.Errorf("couldn't stage the changes: %s", firstLine(out, err))
@@ -226,7 +226,7 @@ func (b *Browser) run(ctx context.Context, p Project, action, arg string) (strin
 		out, err := git("commit", "-m", message)
 		if err != nil {
 			if strings.Contains(out, "Please tell me who you are") || strings.Contains(out, "user.email") {
-				return "", out, errors.New("git on the desktop doesn't know your name and email yet. Set them once there: git config --global user.name / user.email")
+				return "", out, errors.New("git on the host doesn't know your name and email yet. Set them once there: git config --global user.name / user.email")
 			}
 			return "", out, fmt.Errorf("commit failed: %s", firstLine(out, err))
 		}
@@ -245,7 +245,7 @@ func (b *Browser) switchBranch(ctx context.Context, p Project, st repoStatus, na
 		return fmt.Sprintf("Already on %s.", name), "", nil
 	}
 	if n := len(st.files); n > 0 {
-		return "", "", fmt.Errorf("%s has %d uncommitted change%s. Commit them first (or stash them on the desktop), then switch, so nothing moves to the other branch by accident", p.Name, n, plural(n))
+		return "", "", fmt.Errorf("%s has %d uncommitted change%s. Commit them first (or stash them on the host), then switch, so nothing moves to the other branch by accident", p.Name, n, plural(n))
 	}
 	list, err := b.branchList(ctx, p.path, st.branch)
 	if err != nil {

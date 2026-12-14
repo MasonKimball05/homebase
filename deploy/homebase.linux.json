@@ -1,0 +1,10 @@
+{
+  "listen": "0.0.0.0:8090",
+  "log_dir": "logs",
+  "alerts": {
+    "env_file": "homebase.env",
+    "startup_summary": true
+  },
+  "projects": { "roots": ["${HOME}/projects"] },
+  "apps": []
+}

@@ -1,11 +1,11 @@
 # homebase
 
-A small process supervisor and dashboard for the apps I self-host on my
-Windows desktop. It starts them at boot, restarts them when they crash,
+A small process supervisor and dashboard for the apps I self-host, on my
+Windows desktop or a Linux box ([docs/linux.md](docs/linux.md)). It starts them at boot, restarts them when they crash,
 health-checks them, and gives me one page (over Tailscale) to watch and
 control them all. Add an app to a JSON file and it appears on the dashboard.
 
-Written in Go with the standard library only: one `.exe`, no runtime to install.
+Written in Go with the standard library only: one program, no runtime to install.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/dashboard-dark.png">
@@ -34,7 +34,7 @@ Written in Go with the standard library only: one `.exe`, no runtime to install.
 - **Leaves no orphans:** every app is placed in a Windows
   [Job Object](https://learn.microsoft.com/windows/win32/procthread/job-objects)
   that closes with homebase, so even if homebase is force-killed, Windows ends
-  its apps too.
+  its apps too. (On Linux, its systemd service does the same.)
 
 ## Configuration
 
@@ -396,6 +396,8 @@ Reading the queue is open like the rest of the dashboard; queueing, Accept
 and the rest need the `X-Homebase` check. Code: `internal/away`.
 
 ## Install on the desktop
+
+For Linux, see [docs/linux.md](docs/linux.md). This is the Windows setup.
 
 The desktop keeps a clone of this repo in `C:\Users\Admin\projects\homebase`
 and builds from it. First-time setup, in an **elevated** PowerShell:

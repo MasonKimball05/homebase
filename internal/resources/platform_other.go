@@ -1,8 +1,8 @@
-//go:build !windows
+//go:build !windows && !linux
 
 package resources
 
-// Off Windows (macOS, where homebase is developed) there's no implementation:
+// Elsewhere (macOS, where homebase is developed) there's no implementation:
 // the sampler returns at once and the dashboard hides the panel.
 type unsupported struct{}
 

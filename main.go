@@ -18,6 +18,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"slices"
+	"strings"
 	"syscall"
 	"time"
 
@@ -34,6 +35,7 @@ import (
 func main() {
 	configPath := flag.String("config", "homebase.json", "path to config file")
 	check := flag.Bool("check", false, "validate the config and exit without starting anything")
+	source := flag.String("source", "", "print this app's source.repo_dir and source.build command, NUL-separated, and exit (for scripts/update.sh)")
 	testAlert := flag.Bool("test-alert", false, "send a test notification and exit")
 	idleReport := flag.Bool("idle-report", false, "keep away-idle.json (next to the config) up to date with how long this session has been idle; run at logon (see README, Away)")
 	exportTraining := flag.String("export-training", "", "write the local model's accepted Away work to this folder as fine-tuning data (train.jsonl, heldout.jsonl) and exit; see docs/fine-tune-plan.md")
@@ -41,6 +43,14 @@ func main() {
 
 	if *exportTraining != "" {
 		if err := exportTrainingData(*configPath, *exportTraining); err != nil {
+			fmt.Fprintln(os.Stderr, "homebase:", err)
+			os.Exit(1)
+		}
+		return
+	}
+
+	if *source != "" {
+		if err := printSource(*configPath, *source); err != nil {
 			fmt.Fprintln(os.Stderr, "homebase:", err)
 			os.Exit(1)
 		}
@@ -71,6 +81,30 @@ func main() {
 		fmt.Fprintln(os.Stderr, "homebase:", err)
 		os.Exit(1)
 	}
+}
+
+// printSource writes where an app's code is and how to build it. NUL can't
+// appear in an argument, so a shell can split this safely whatever it holds.
+func printSource(configPath, name string) error {
+	cfg, err := config.Load(configPath)
+	if err != nil {
+		return err
+	}
+	var known []string
+	for _, a := range cfg.Apps {
+		if a.Name != name {
+			known = append(known, a.Name)
+			continue
+		}
+		if a.Source == nil {
+			return fmt.Errorf("%q has no \"source\" block in %s, so there's nothing to pull or build", name, configPath)
+		}
+		for _, s := range append([]string{a.Source.RepoDir}, a.Source.Build...) {
+			fmt.Print(s, "\x00")
+		}
+		return nil
+	}
+	return fmt.Errorf("no app named %q in %s (known: %s)", name, configPath, strings.Join(append(known, "homebase"), ", "))
 }
 
 // checkConfig validates the file and the things it points at, so a typo is
@@ -204,7 +238,7 @@ func run(configPath string) error {
 	host, _ := os.Hostname()
 	go alerts.NewWatcher(mgr.Statuses, notifier, cfg.Alerts, host, logf).Run(ctx)
 
-	// CPU and memory for the machine and each app (Windows only; a no-op elsewhere).
+	// CPU and memory for the machine and each app (a no-op on macOS).
 	usage := resources.NewSampler(func() map[string]uint32 {
 		roots := map[string]uint32{}
 		for _, st := range mgr.Statuses() {

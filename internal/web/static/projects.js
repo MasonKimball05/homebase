@@ -259,7 +259,7 @@ async function gitAction(action, body) {
   const p = projects.find((x) => x.id === route().id);
   if (!p || busy) return;
   if (action === "push" && !confirm(`Push ${p.ahead} commit${p.ahead === 1 ? "" : "s"} from ${p.name} to ${p.upstream}?`)) return;
-  if (action === "pull" && !confirm(`Pull ${p.behind} commit${p.behind === 1 ? "" : "s"} from ${p.upstream} into ${p.name} on the desktop?`)) return;
+  if (action === "pull" && !confirm(`Pull ${p.behind} commit${p.behind === 1 ? "" : "s"} from ${p.upstream} into ${p.name} on the host?`)) return;
   busy = true;
   renderSync(p);
   showResult(true, VERB[action]);
@@ -330,7 +330,7 @@ async function loadBranches(p) {
     const groups = [];
     if (local.length) {
       const g = make("optgroup");
-      g.label = "On the desktop";
+      g.label = "On the host";
       g.append(...local.map(opt));
       groups.push(g);
     }
@@ -358,7 +358,7 @@ el("p-branch").addEventListener("change", () => {
     return;
   }
   const remote = pick.selectedOptions[0]?.textContent.includes("(from ");
-  if (!confirm(`Switch ${p.name} on the desktop from ${p.branch} to ${to}?${remote ? `\n\n${to} isn't on the desktop yet: it'll be created from the remote's copy.` : ""}`)) {
+  if (!confirm(`Switch ${p.name} on the host from ${p.branch} to ${to}?${remote ? `\n\n${to} isn't on the host yet: it'll be created from the remote's copy.` : ""}`)) {
     pick.value = p.branch;
     return;
   }

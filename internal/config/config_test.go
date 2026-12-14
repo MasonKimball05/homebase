@@ -3,6 +3,7 @@ package config
 import (
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -120,5 +121,26 @@ func TestAISection(t *testing.T) {
 		if _, err := Parse([]byte(`{"ai":{"ollama":`+bad+`},"apps":[]}`), t.TempDir()); err == nil {
 			t.Errorf("ai.ollama %s should be refused", bad)
 		}
+	}
+}
+
+func TestExpandsVariables(t *testing.T) {
+	t.Setenv("HB_HOME", "/home/me")
+	cfg, err := Parse([]byte(`{"apps":[{"name":"web","dir":"${HB_HOME}/apps/web","command":"web",
+		"args":["-data","${HB_HOME}/data","-price","$5"],"env_file":"${HB_HOME}/web.env",
+		"source":{"repo_dir":"${HB_HOME}/projects/web","build":["go","build","-o","${HB_HOME}/apps/web/web","."]}}]}`), t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	a := cfg.Apps[0]
+	got := []string{filepath.ToSlash(a.Dir), a.Args[1], a.Args[3], filepath.ToSlash(a.EnvFile), filepath.ToSlash(a.Source.RepoDir), a.Source.Build[3]}
+	want := []string{"/home/me/apps/web", "/home/me/data", "$5", "/home/me/web.env", "/home/me/projects/web", "/home/me/apps/web/web"}
+	if !slices.Equal(got, want) && filepath.Separator == '/' {
+		t.Errorf("got %q\nwant %q", got, want)
+	}
+
+	_, err = Parse([]byte(`{"apps":[{"name":"web","dir":"${HB_NOT_SET}/apps","command":"web"}]}`), t.TempDir())
+	if err == nil || !strings.Contains(err.Error(), "HB_NOT_SET") {
+		t.Errorf("an unset variable should be an error naming it, got %v", err)
 	}
 }

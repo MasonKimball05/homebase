@@ -1,0 +1,28 @@
+# homebase as a systemd user service (installed by scripts/install-linux.sh to
+# ~/.config/systemd/user/). %h is your home folder.
+[Unit]
+Description=homebase: supervises the apps hosted on this machine
+# Keep trying however often it fails: there's nobody at a server to press start.
+StartLimitIntervalSec=0
+
+[Service]
+WorkingDirectory=%h/apps/homebase
+ExecStart=%h/apps/homebase/homebase -config %h/apps/homebase/homebase.json
+# A user service doesn't read your shell's startup files, so PATH is spelled
+# out here. Apps inherit it.
+Environment=PATH=%h/.local/bin:%h/.cargo/bin:%h/.dotnet:%h/go/bin:/usr/local/go/bin:/usr/local/bin:/usr/bin:/bin:/snap/bin
+Restart=always
+RestartSec=2
+
+# Stopping: only homebase gets the SIGTERM, and it stops each app itself
+# (within its stop_timeout_sec). Whatever is still running in this service's
+# control group after that is killed, and the same happens when homebase
+# itself dies, so no app outlives it. This is what the Job Object does on Windows.
+KillMode=mixed
+TimeoutStopSec=60
+# If an app runs the machine out of memory, only that app dies. (The default
+# would stop homebase, and every other app with it.)
+OOMPolicy=continue
+
+[Install]
+WantedBy=default.target

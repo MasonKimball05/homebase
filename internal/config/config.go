@@ -16,7 +16,7 @@ import (
 
 type Config struct {
 	// Listen is the dashboard's address, e.g. "0.0.0.0:8090". Keep it behind
-	// a firewall rule that only allows Tailscale (see scripts/install-windows.ps1).
+	// a firewall rule that only allows Tailscale (the install scripts add one).
 	Listen string `json:"listen"`
 	// LogDir holds one rolling log file per app. Relative paths are resolved
 	// against the config file's folder.
@@ -155,7 +155,8 @@ type App struct {
 	Name  string `json:"name"`
 	Title string `json:"title"`
 
-	// What to run. Command may be a path relative to Dir.
+	// What to run. Command may be a path relative to Dir. ${HOME} and other
+	// ${VAR}s are expanded here, in EnvFile and in Source (see expandApp).
 	Dir     string   `json:"dir"`
 	Command string   `json:"command"`
 	Args    []string `json:"args"`
@@ -198,7 +199,7 @@ type App struct {
 	UnhealthyAfter       int  `json:"unhealthy_after"`
 
 	// Source is optional: where the app's code lives and how to build it.
-	// homebase itself never runs this; scripts/update.ps1 uses it.
+	// homebase itself never runs this; scripts/update.ps1 and update.sh do.
 	Source *Source `json:"source,omitempty"`
 
 	// Timings, in seconds. Zero means use the default.
@@ -253,6 +254,9 @@ func Parse(data []byte, baseDir string) (Config, error) {
 		cfg.LogDir = "logs"
 	}
 	cfg.LogDir = resolve(baseDir, cfg.LogDir)
+	if err := expand(&cfg.Alerts.EnvFile); err != nil {
+		return Config{}, fmt.Errorf("alerts.env_file: %w", err)
+	}
 	if cfg.Alerts.EnvFile != "" {
 		cfg.Alerts.EnvFile = resolve(baseDir, cfg.Alerts.EnvFile)
 	}
@@ -289,6 +293,9 @@ func Parse(data []byte, baseDir string) (Config, error) {
 	seen := map[string]bool{}
 	for i := range cfg.Apps {
 		a := &cfg.Apps[i]
+		if err := expandApp(a); err != nil {
+			return Config{}, fmt.Errorf("app %q: %w", a.Name, err)
+		}
 		if !nameRe.MatchString(a.Name) {
 			return Config{}, fmt.Errorf("app #%d: name %q must be lowercase letters, digits and dashes", i+1, a.Name)
 		}
@@ -359,6 +366,49 @@ func Parse(data []byte, baseDir string) (Config, error) {
 		}
 	}
 	return cfg, nil
+}
+
+var varRe = regexp.MustCompile(`\$\{(\w+)\}`)
+
+// expand replaces each ${VAR} in s from homebase's own environment. Only that
+// form: a bare $ is left alone. An unset variable is an error, since an empty
+// one would quietly turn ${HOME}/apps into /apps.
+func expand(s *string) error {
+	var missing string
+	*s = varRe.ReplaceAllStringFunc(*s, func(m string) string {
+		name := m[2 : len(m)-1]
+		v, ok := os.LookupEnv(name)
+		if !ok {
+			missing = name
+		}
+		return v
+	})
+	if missing != "" {
+		return fmt.Errorf("the environment variable %s isn't set", missing)
+	}
+	return nil
+}
+
+// expandApp expands an app's paths and command lines, so one config works
+// whatever the account is called. (scripts/update.ps1 reads the JSON itself
+// and doesn't expand, so keep to plain paths on Windows.)
+func expandApp(a *App) error {
+	fields := []*string{&a.Dir, &a.Command, &a.EnvFile}
+	for i := range a.Args {
+		fields = append(fields, &a.Args[i])
+	}
+	if a.Source != nil {
+		fields = append(fields, &a.Source.RepoDir)
+		for i := range a.Source.Build {
+			fields = append(fields, &a.Source.Build[i])
+		}
+	}
+	for _, f := range fields {
+		if err := expand(f); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func resolve(base, p string) string {

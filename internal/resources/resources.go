@@ -4,7 +4,8 @@
 // An app's usage is the sum over its process tree: the process homebase
 // started plus everything it launched (a Rails app's helpers, a shell wrapper
 // and the real server...). The math lives here and is tested with a fake
-// platform; reading the numbers from the OS is in platform_windows.go.
+// platform; reading the numbers from the OS is in platform_windows.go and, for
+// Linux, procfs.go.
 package resources
 
 import (
@@ -15,8 +16,8 @@ import (
 	"time"
 )
 
-// ErrUnsupported means this OS has no implementation (only Windows does;
-// homebase's home is a Windows desktop).
+// ErrUnsupported means this OS has no implementation (only the ones homebase
+// hosts apps on do: Windows and Linux).
 var ErrUnsupported = errors.New("resource monitoring isn't supported on this OS")
 
 // AppUsage is one app's share of the machine.
@@ -51,7 +52,7 @@ type Snapshot struct {
 // ---- what a platform provides ----
 
 type cpuTimes struct {
-	Idle, Kernel, User time.Duration // since boot; on Windows, Kernel includes Idle
+	Idle, Kernel, User time.Duration // since boot; Kernel includes Idle (Windows counts it so)
 }
 
 type memInfo struct {
@@ -230,7 +231,7 @@ func (s *Sampler) sample() {
 }
 
 // systemCPU is the share of time the CPUs weren't idle between two readings.
-// GetSystemTimes counts idle time inside kernel time, so busy = total - idle.
+// Idle time is counted inside kernel time, so busy = total - idle.
 func systemCPU(prev, cur cpuTimes) float64 {
 	total := (cur.Kernel - prev.Kernel) + (cur.User - prev.User)
 	idle := cur.Idle - prev.Idle

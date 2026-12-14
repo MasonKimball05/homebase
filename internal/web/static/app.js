@@ -12,7 +12,7 @@ let logApp = null;    // app whose logs are open
 let logAfter = 0;     // last log seq received
 let logTimer = null;
 const pending = new Set(); // apps with an action in flight
-let usage = null;          // latest CPU/memory readings (absent off Windows)
+let usage = null;          // latest CPU/memory readings (absent on macOS)
 
 async function refresh() {
   try {
