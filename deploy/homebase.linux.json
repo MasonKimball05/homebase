@@ -6,5 +6,8 @@
     "startup_summary": true
   },
   "projects": { "roots": ["${HOME}/projects"] },
+  "backups": {},
+  "updates": {},
+  "monitor": {},
   "apps": []
 }

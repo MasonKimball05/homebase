@@ -35,9 +35,10 @@ const (
 	maxOutput     = 20 << 10
 )
 
-// runGitAction runs git and returns everything it printed (stdout and
-// stderr together, as you'd see in a terminal).
-func runGitAction(ctx context.Context, dir string, args ...string) ([]byte, error) {
+// RunGitAction runs git and returns everything it printed (stdout and
+// stderr together, as you'd see in a terminal). It never waits for a person:
+// with no saved login it fails. internal/deploy uses it too.
+func RunGitAction(ctx context.Context, dir string, args ...string) ([]byte, error) {
 	full := append([]string{"-c", "core.quotepath=off", "-C", dir}, args...)
 	cmd := exec.CommandContext(ctx, "git", full...)
 	cmd.Env = append(os.Environ(),

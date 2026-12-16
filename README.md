@@ -1,7 +1,8 @@
 # homebase
 
 A small process supervisor and dashboard for the apps I self-host, on my
-Windows desktop or a Linux box ([docs/linux.md](docs/linux.md)). It starts them at boot, restarts them when they crash,
+Windows desktop or a Linux box ([docs/linux.md](docs/linux.md)), with
+desktop apps for [the Mac](#the-mac-app) and Linux to watch it from. It starts them at boot, restarts them when they crash,
 health-checks them, and gives me one page (over Tailscale) to watch and
 control them all. Add an app to a JSON file and it appears on the dashboard.
 
@@ -28,6 +29,12 @@ Written in Go with the standard library only: one program, no runtime to install
 - **Never duplicates an app:** if something is already answering on an app's
   health URL (say, the old startup task), homebase reports it as *External*
   instead of starting a second copy that would fail on "port in use".
+- **Nightly backups** of each app's data, with a second copy elsewhere ([below](#backups)).
+- **Updates from git:** shows which apps have new commits, with an Update button ([below](#updating-from-the-dashboard)).
+- **Response times:** a 12-hour graph per app, so one that's getting slower stands out.
+- **Disk space and temperature,** and **other machines** running homebase, each with alerts.
+- **Standing in:** if a machine is away, another runs its apps from a fresh copy
+  of their data, and hands the data back afterwards ([below](#standing-in)).
 - **Phone alerts** through [ntfy](https://ntfy.sh): a crash loop, an app that
   crashed for good, or failing health checks, then a follow-up when it
   recovers. Optionally a morning "desktop is up: 2/2 apps running" check-in.
@@ -99,6 +106,175 @@ optional keys make that tidy:
   starts and can't replace `ollama.exe` while homebase's copy holds it). If
   nothing answers within 3 minutes, homebase starts its copy anyway.
 
+## Changing the config while it runs
+
+**Reload config** (under the apps) reads `homebase.json` again: new apps start,
+removed ones stop, and only apps whose own settings changed restart. The rest
+don't notice. An app you'd stopped stays stopped. If the file has a mistake,
+nothing changes and it says what's wrong. Anything outside `apps` still needs
+homebase itself to restart, and it'll say so.
+
+## Backups
+
+```jsonc
+"backups": {
+  "at": "03:30",                 // every night; all of these have defaults
+  "keep_days": 14,               // older ones go, but never an app's newest
+  "dir": "backups",              // next to homebase.json
+  "copy_to": ["E:\\Backups"],    // a second copy, e.g. on another drive
+  "copy_to_peers": ["mini"]      // and/or on another machine (see Other machines)
+}
+```
+
+and, per app, what to save (files or folders, relative to its `dir`):
+
+```jsonc
+"backup": ["storage", "config/master.key"]
+```
+
+Each app gets one zip a night in `backups/<app>/`, read back after it's
+written. SQLite databases are copied with SQLite's own backup feature, so apps
+keep running while it happens; that needs Python on the machine. A machine that
+was off at that time catches up when it's next on. **Back up now** does it on
+the spot, and an update from the dashboard backs the app up first.
+
+Your phone hears about it if a backup fails, if an app has had none for a day
+and a half, or if a second copy is more than three days behind.
+
+**To restore:** stop the app on the dashboard, unzip the backup on that machine
+(`RESTORE.txt` inside says where each thing goes), put the files back, delete
+any `-wal` and `-shm` files left next to a database, and start the app.
+
+Backups hold your data as it is, so treat them like the originals. There's no
+way to download one from the dashboard.
+
+## Updating from the dashboard
+
+```jsonc
+"updates": { "check_every_min": 30 }
+```
+
+For every app with a `source` block, homebase looks for commits it isn't
+running yet. The card shows how many, and **Update** does what
+`make update APP=<name>` does: pull, stop, back up, build, start, with the
+build's output in the app's log. If any of that fails, the repo is put back to
+where it was and the old version starts again. Homebase itself can't be updated
+this way; use `make update APP=homebase`.
+
+## Other machines
+
+```jsonc
+"peers": {
+  "env_file": "peers.env",       // PEER_TOKEN=..., only needed to share backups
+  "machines": [
+    { "name": "mini", "url": "http://mini:8090/", "alert_after_min": 10 },
+    { "name": "arkans-pc1", "url": "http://arkans-pc1:8090/" }
+  ]
+}
+```
+
+If a whole machine goes down, nothing on it can tell you, but another one can.
+Leave out `alert_after_min` for a machine that's often switched off: it's then
+only shown on the dashboard.
+
+To let a machine keep another's backups, set `"accept_backups": true` in the
+receiving machine's `backups`, and put the same `PEER_TOKEN` (20 characters or
+more, e.g. from `openssl rand -hex 24`) in both machines' `peers.env`. They
+arrive in `backups/from-<machine>/`.
+
+## Standing in
+
+If the desktop doesn't answer, another machine (this Mac, or the mini PC) can
+run its apps until it's back:
+
+1. While the desktop answers, the other machine keeps a copy of each app's
+   data, checked every 30 seconds and fetched when it changed.
+2. When the desktop hasn't answered for 10 minutes (`after_min`), it starts the
+   apps itself, from that copy. You get an alert.
+3. When the desktop is back, the app stops here, its data goes back, and the
+   desktop starts it. After being off or asleep for 2 minutes or more, the
+   desktop first waits up to 2 minutes to hear from the other machine.
+
+Data is never merged. The desktop takes it back only if its own hasn't changed
+since the copy was made. If both changed, both are kept, you get an alert, and
+the other machine's dashboard asks which one you want. The one you didn't pick
+stays in the `standin` folder, next to the config, with the latest few from
+before. That can happen if you change something in the last seconds before the
+desktop goes off, or if the other machine is asleep when the desktop comes
+back: it then starts without the changes, after its 2 minutes.
+
+It only starts by itself from a copy that was up to date when the desktop left.
+If this machine was asleep or offline then, the dashboard offers the copy it
+has, with its age, and you decide. Time during which this machine is offline
+doesn't count as the desktop being away: it asks Tailscale whether it's
+connected. And it needs a first copy, so the desktop has to be up once after
+you set this up.
+
+On the desktop, say who may stand in, and which files the app writes:
+
+```jsonc
+"peers": { "env_file": "peers.env", "machines": [] },
+// in the app:
+"stand_in": { "by": "mac", "data": ["${LOCALAPPDATA}\\JobTracker\\jobs.db"] }
+```
+
+On the other machine, list the app with its own way of starting it,
+`"autostart"` off, and the same data in the same order:
+
+```jsonc
+"peers": {
+  "env_file": "peers.env",
+  "me": "mac",                   // the name the desktop uses in "by"
+  "machines": [{ "name": "arkans-pc1", "url": "http://arkans-pc1:8090/" }]
+},
+// in the app:
+"stand_in": { "for": "arkans-pc1", "data": ["data/jobs.db"] }
+```
+
+`peers.env` holds the same `PEER_TOKEN` on both. Good to know:
+
+- List only what the app writes. Passwords and keys aren't copied: an app that
+  needs them needs its own on each machine.
+- It suits apps that keep everything in files or SQLite. Leave out ones tied to
+  a machine (a GPU, media drives) or that must only ever run once (a chat bot).
+- Switch off an app's background jobs on the machine standing in, if it has
+  any. They change the data by themselves, so more often it'll have changed in
+  both places (`Radar__Enabled` in `deploy/homebase.mac.json`).
+- Keep the app at the same version on both. Data from a version with different
+  database tables isn't taken back without asking you.
+- Bookmarks still point at the desktop. While it's away, open the app from the
+  other machine's dashboard.
+
+### On a Mac
+
+```bash
+scripts/install-mac.sh             # runs homebase now and at login; --remove undoes it
+```
+
+It uses `deploy/homebase.mac.json`, which has Job Tracker and Gradtrack. Put
+Job Tracker there first, and build Gradtrack's styles:
+
+```bash
+dotnet publish ~/projects/GitHub/job-tracker/src/JobTracker -c Release -o ~/apps/jobtracker
+```
+
+```bash
+cd ~/projects/GitHub/gradtrack && PATH=/opt/homebrew/opt/ruby/bin:$PATH RAILS_ENV=production bin/rails assets:precompile
+```
+
+A Mac only stands in while it's awake, and its dashboard is only reachable from
+the Mac itself. A machine that's always on does this better.
+
+## Disk space and temperature
+
+```jsonc
+"monitor": {
+  "disks": ["F:\\"],             // besides the ones homebase, its backups and its apps are on
+  "disk_alert_percent": 90,
+  "temp_alert_c": 90             // the processor, for 5 minutes; Linux only
+}
+```
+
 ## Phone alerts
 
 | Event | When | Priority |
@@ -106,6 +282,10 @@ optional keys make that tidy:
 | Crash loop | 3+ restarts within 10 minutes (configurable) | urgent |
 | Crashed | exited and its restart policy says don't restart | urgent |
 | Unhealthy | running, but the health check failed 3 times in a row | high |
+| Backup trouble | a backup failed or is overdue, or its second copy is | high |
+| Disk nearly full | over `disk_alert_percent` | high |
+| Too hot | the processor has been over `temp_alert_c` for 5 minutes | high |
+| Machine gone | another machine hasn't answered for its `alert_after_min` | urgent |
 | Recovered | an app you were alerted about is healthy again (a crash-looper must stay up for 2 min) | normal |
 | Startup summary | about a minute after homebase starts, if `startup_summary` is on | low |
 
@@ -457,10 +637,44 @@ That runs [`scripts/update.ps1`](scripts/update.ps1) on the desktop over SSH:
 `deploy/homebase.json` in this repo is the source of truth for the desktop's
 config: edit it here, push, and `make update APP=homebase`.
 
+## The Mac app
+
+`desktop/mac` is a native app showing every machine that runs homebase: a
+sidebar with how each is doing, the selected one's dashboard beside it, and a
+menu bar icon with the same at a glance. Links to the hosted apps open in the
+browser.
+
+```bash
+cd desktop/mac
+make install     # builds, signs, and puts it in /Applications (needs Xcode)
+make test
+```
+
+It starts with `arkans-pc1`; **Add Machine…** takes a Tailscale name like
+`mini`. A machine that's off is shown in gray and doesn't count as trouble:
+the menu bar icon turns into a warning, and the Dock icon gets a number, only
+when a machine that answers has an app that crashed or stopped responding.
+
+Closing the window leaves it running; click the Dock icon to bring the window
+back. (Quit, from the Dock or with ⌘Q, stops it entirely.) On a full menu bar,
+macOS keeps the menu bar icon behind the button that shows hidden items.
+Settings (⌘,) has the menu bar icon and opening at login.
+
+It reads `/api/status` and shows the dashboard's own pages, so features added
+to the dashboard appear without updating the app. It connects over plain HTTP,
+which Tailscale encrypts; macOS allows that only for short names, IP addresses
+and `*.ts.net`.
+
 ## Security
 
-- The dashboard can only start/stop apps **listed in the config file**. There is
-  no API for running arbitrary commands, and the config isn't editable from the web.
+- The dashboard can only start, stop and update apps **listed in the config file**.
+  Updating runs that app's `source.build` command, exactly as the config has it,
+  on code from its own repo. There's no API for running anything else, and the
+  config isn't editable from the web.
+- Backups can't be read over the network. Another machine can leave its own
+  here only if `accept_backups` is on and it has the shared token.
+- An app's data can be read or replaced by another machine only with the shared
+  token, and only for apps whose `stand_in` names that machine.
 - Access is limited to Tailscale by the Windows Firewall rule.
 - Action endpoints require a custom `X-Homebase` header and reject cross-site
   `Sec-Fetch-Site`, so another website open in your browser can't press the
@@ -492,6 +706,7 @@ internal/supervisor/
   proc_unix.go               process groups + SIGTERM/SIGKILL (for dev on a Mac)
   logs.go                    ring buffer + rotating log file
 internal/alerts/             watches statuses, decides what's worth a notification, sends via ntfy
+internal/standin/            running another machine's apps while it's away, and giving the data back
 internal/ai/                 the Ollama proxy behind the chat page (and Loom)
 internal/web/                JSON API + embedded dashboard (HTML/CSS/JS)
 scripts/install-windows.ps1  one-time desktop setup
@@ -519,9 +734,8 @@ down with it.
 
 ## Ideas
 
-- CPU usage and a small response-time sparkline per app
-- Reload the config without restarting homebase
-- "Deploy" button: pull and rebuild an app from its git repo
+- Update homebase itself from the dashboard
+- Keep the response-time graph across a restart of homebase
 
 ## License
 

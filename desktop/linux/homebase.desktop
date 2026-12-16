@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Homebase
+Comment=Watch and control the apps hosted on this machine
+Exec=@HOME@/apps/homebase/homebase-app
+Icon=io.github.masonkimball05.Homebase
+Categories=System;Monitor;
+Keywords=server;apps;hosting;dashboard;
+StartupNotify=true

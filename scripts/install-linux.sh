@@ -12,6 +12,7 @@
 #   3. With sudo: let it run without you logged in, and, if the ufw firewall is
 #      on, allow connections that come in through Tailscale.
 #   4. Start it.
+#   5. If the machine has a desktop, add the Homebase app to its app menu.
 #
 # Safe to run again. See docs/linux.md.
 set -euo pipefail
@@ -32,7 +33,7 @@ main() {
 
     say "Building homebase"
     mkdir -p "$dir"
-    go build -C "$repo" -trimpath -o "$dir/homebase.new" .
+    go build -C "$repo" -trimpath -buildvcs=false -o "$dir/homebase.new" .
     if [ ! -e "$dir/homebase.json" ]; then
         cp "$repo/deploy/homebase.linux.json" "$dir/homebase.json"
     else
@@ -61,6 +62,12 @@ main() {
     systemctl --user restart homebase
 
     firewall "$port"
+
+    # Desktops list their login sessions here; a server has neither folder.
+    if compgen -G '/usr/share/wayland-sessions/*.desktop' >/dev/null || compgen -G '/usr/share/xsessions/*.desktop' >/dev/null; then
+        say "Adding the Homebase app"
+        "$repo/scripts/install-linux-app.sh" || echo "The app wasn't added; homebase itself is fine. Try scripts/install-linux-app.sh again later."
+    fi
 
     for i in $(seq 30); do
         if curl -fsS "http://127.0.0.1:$port/api/status" >/dev/null 2>&1; then

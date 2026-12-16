@@ -1,0 +1,279 @@
+#!/usr/bin/python3
+"""Homebase as a Linux app: the dashboard in a window of its own.
+
+It only shows homebase and can start or stop it. Homebase itself is the
+systemd user service (deploy/homebase.service), which runs from boot whether or
+not this window is open, so closing the window never stops your apps.
+
+GTK 4, libadwaita and WebKitGTK through Python: Ubuntu's desktop has all but
+gir1.2-webkit-6.0, which scripts/install-linux-app.sh adds. Nothing to build.
+"""
+
+import json
+import subprocess
+import threading
+import urllib.request
+from pathlib import Path
+from urllib.parse import urlsplit
+
+import gi
+
+gi.require_version("Gtk", "4.0")
+gi.require_version("Adw", "1")
+gi.require_version("WebKit", "6.0")
+from gi.repository import Adw, Gio, GLib, Gtk, WebKit  # noqa: E402
+
+APP_ID = "io.github.masonkimball05.Homebase"  # also the .desktop and icon file names
+CONFIG = Path.home() / "apps/homebase/homebase.json"
+
+
+def dashboard_url(config=CONFIG):
+    """Where this machine's homebase listens, seen from this machine."""
+    try:
+        listen = json.loads(config.read_text()).get("listen") or ""
+    except (OSError, ValueError):
+        listen = ""
+    host, _, port = listen.rpartition(":")
+    if host in ("", "0.0.0.0", "[::]"):
+        host = "127.0.0.1"
+    return f"http://{host}:{port or 8090}/"
+
+
+def is_ours(uri, base):
+    """Whether a link stays in this window: homebase's own pages do."""
+    a, b = urlsplit(uri), urlsplit(base)
+    return (a.scheme, a.netloc) == (b.scheme, b.netloc) or a.scheme == "about"
+
+
+def answering(base):
+    try:
+        with urllib.request.urlopen(base + "api/status", timeout=3) as r:
+            return r.status == 200
+    except OSError:
+        return False
+
+
+def sandbox_works():
+    """WebKit runs pages in a bubblewrap sandbox, and aborts the whole app where
+    the system doesn't allow one. Ubuntu does; find out before relying on it."""
+    try:
+        return subprocess.run(["bwrap", "--ro-bind", "/", "/", "--proc", "/proc", "--unshare-all", "true"], capture_output=True, timeout=10).returncode == 0
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+
+
+def service(*args):
+    """systemctl --user <args> homebase: (worked, what it said)."""
+    try:
+        p = subprocess.run(["systemctl", "--user", *args, "homebase"], capture_output=True, text=True, timeout=90)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        return False, str(e)
+    return p.returncode == 0, (p.stdout + p.stderr).strip()
+
+
+def in_background(work, then):
+    """Runs work() off the UI thread and gives then() its result back on it."""
+    threading.Thread(target=lambda: GLib.idle_add(lambda r=work(): then(r) and False), daemon=True).start()
+
+
+class Window(Adw.ApplicationWindow):
+    def __init__(self, app):
+        super().__init__(application=app, title="Homebase", default_width=1120, default_height=820)
+        self.set_size_request(360, 300)
+        self.base = dashboard_url()
+        self.up = None  # not known yet
+        self.busy = False  # a start, stop or restart is under way
+        self.can_show = None  # whether WebKit's sandbox works here, once checked
+
+        self.web = WebKit.WebView(vexpand=True)
+        self.web.connect("decide-policy", self.on_link)
+        self.web.connect("load-failed", lambda *_: True)  # the poll shows a better page than WebKit's
+        self.web.connect("web-process-terminated", self.on_crash)
+        self.web.connect("script-dialog", self.on_question)
+
+        self.page = Adw.StatusPage(icon_name=APP_ID)
+        self.button = Gtk.Button(halign=Gtk.Align.CENTER, css_classes=["pill", "suggested-action"])
+        self.button.connect("clicked", lambda *_: self.on_button())
+        self.page.set_child(self.button)
+
+        self.stack = Gtk.Stack(transition_type=Gtk.StackTransitionType.CROSSFADE)
+        self.stack.add_named(self.page, "page")
+        self.stack.add_named(self.web, "web")
+
+        back = Gtk.Button(icon_name="go-previous-symbolic", tooltip_text="Back", action_name="win.back")
+        reload = Gtk.Button(icon_name="view-refresh-symbolic", tooltip_text="Reload", action_name="win.reload")
+        menu = Gio.Menu()
+        menu.append("Open in Browser", "win.browser")
+        control = Gio.Menu()
+        control.append("Restart Homebase…", "win.restart")
+        control.append("Stop Homebase…", "win.stop")
+        menu.append_section(None, control)
+        header = Adw.HeaderBar()
+        header.pack_start(back)
+        header.pack_start(reload)
+        header.pack_end(Gtk.MenuButton(icon_name="open-menu-symbolic", tooltip_text="Menu", menu_model=menu, primary=True))
+
+        self.toasts = Adw.ToastOverlay(child=self.stack)
+        view = Adw.ToolbarView(content=self.toasts)
+        view.add_top_bar(header)
+        self.set_content(view)
+
+        self.action("back", self.web.go_back, "<Alt>Left")
+        self.action("reload", self.web.reload, "<Ctrl>r", "F5")
+        self.action("browser", lambda: self.open_outside(self.web.get_uri() or self.base))
+        self.action("restart", self.ask_restart)
+        self.action("stop", self.ask_stop)
+        self.action("zoom-in", lambda: self.zoom(0.1), "<Ctrl>plus", "<Ctrl>equal")
+        self.action("zoom-out", lambda: self.zoom(-0.1), "<Ctrl>minus")
+        self.action("zoom-reset", lambda: self.web.set_zoom_level(1), "<Ctrl>0")
+        self.web.get_back_forward_list().connect("changed", lambda *_: self.refresh_actions())
+
+        self.show_page("Connecting to Homebase…")
+        self.refresh_actions()
+        self.poll()
+        GLib.timeout_add_seconds(2, self.poll)
+
+    def action(self, name, run, *keys):
+        a = Gio.SimpleAction.new(name, None)
+        a.connect("activate", lambda *_: run())
+        self.add_action(a)
+        self.get_application().set_accels_for_action(f"win.{name}", list(keys))
+
+    def refresh_actions(self):
+        on = bool(self.up) and not self.busy
+        for name in ("reload", "browser", "restart", "stop"):
+            self.lookup_action(name).set_enabled(on)
+        self.lookup_action("back").set_enabled(on and self.web.can_go_back())
+
+    def zoom(self, by):
+        self.web.set_zoom_level(min(max(self.web.get_zoom_level() + by, 0.5), 3))
+
+    # ---- is homebase up? ----
+
+    def poll(self):
+        if not self.busy:
+            in_background(self.look, self.on_poll)
+        return True  # keep the timer going
+
+    def look(self):
+        if self.can_show is None:
+            self.can_show = sandbox_works()
+        return answering(self.base), service("is-active")[1]
+
+    def on_poll(self, result):
+        up, state = result
+        if self.busy:
+            return  # asked before a button was pressed: out of date
+        if up and not self.can_show:
+            self.show_page("Homebase is running", "This system doesn't allow the sandbox the dashboard needs to open here, so it opens in your browser.", "Open in Browser", lambda: self.open_outside(self.base))
+        elif up and not self.up:
+            # Just came up. Load afresh: it may have been updated meanwhile.
+            if self.web.get_uri():
+                self.web.reload()
+            else:
+                self.web.load_uri(self.base)
+            self.stack.set_visible_child_name("web")
+        elif not up:
+            if state in ("active", "activating"):
+                self.show_page("Homebase is starting…", "Your apps come up with it.")
+            else:
+                self.show_page("Homebase isn't running", "None of the apps it looks after are running either.", "Start Homebase", lambda: self.control("start", "Starting Homebase…"))
+        if up != self.up:
+            self.up = up
+            self.refresh_actions()
+
+    def show_page(self, title, text="", button="", run=None):
+        self.page.set_title(title)
+        self.page.set_description(text)
+        self.button.set_label(button)
+        self.button.set_visible(bool(button))
+        self.on_button = run
+        self.stack.set_visible_child_name("page")
+
+    def on_crash(self, *_):
+        self.up = False
+        self.show_page("The page stopped working", "Homebase and your apps aren't affected.")  # the next poll reloads it
+
+    # ---- start, stop, restart ----
+
+    def control(self, what, message):
+        self.busy = True
+        self.show_page(message)
+        self.refresh_actions()
+
+        def done(result):
+            ok, said = result
+            self.busy, self.up = False, None
+            if not ok:
+                self.toasts.add_toast(Adw.Toast(title=f"Couldn't {what} Homebase: {said or 'no reason given'}", use_markup=False, timeout=10))
+            self.refresh_actions()
+            self.poll()
+
+        in_background(lambda: service(what), done)
+
+    def ask(self, title, text, button, run):
+        d = Adw.AlertDialog(heading=title, body=text)
+        d.add_response("cancel", "Cancel")
+        d.add_response("yes", button)
+        d.set_response_appearance("yes", Adw.ResponseAppearance.DESTRUCTIVE)
+        d.set_default_response("cancel")
+        d.set_close_response("cancel")
+        d.connect("response", lambda _, r: run() if r == "yes" else None)
+        d.present(self)
+
+    def ask_stop(self):
+        self.ask("Stop Homebase?", "Every app it looks after stops too, until you start it again or the machine restarts.", "Stop Everything", lambda: self.control("stop", "Stopping Homebase…"))
+
+    def ask_restart(self):
+        self.ask("Restart Homebase?", "Every app it looks after restarts with it.", "Restart Everything", lambda: self.control("restart", "Restarting Homebase…"))
+
+    def on_question(self, _web, question):
+        """The dashboard's own confirm("Stop Tally?"), as a native dialog."""
+        if question.get_dialog_type() != WebKit.ScriptDialogType.CONFIRM:
+            return False
+        question = question.ref()  # kept until it's answered
+        d = Adw.AlertDialog(body=question.get_message())
+        d.add_response("cancel", "Cancel")
+        d.add_response("ok", "OK")
+        d.set_response_appearance("ok", Adw.ResponseAppearance.SUGGESTED)
+        d.set_default_response("ok")
+        d.set_close_response("cancel")
+
+        def answer(_, r):
+            question.confirm_set_confirmed(r == "ok")
+            question.close()
+
+        d.connect("response", answer)
+        d.present(self)
+        return True
+
+    # ---- links ----
+
+    def on_link(self, _web, decision, kind):
+        if kind == WebKit.PolicyDecisionType.RESPONSE:
+            return False
+        uri = decision.get_navigation_action().get_request().get_uri()
+        if kind == WebKit.PolicyDecisionType.NAVIGATION_ACTION and is_ours(uri, self.base):
+            return False
+        # Your apps, and anything else that isn't homebase, belong in the browser.
+        decision.ignore()
+        self.open_outside(uri)
+        return True
+
+    def open_outside(self, uri):
+        if urlsplit(uri).scheme in ("http", "https"):
+            Gtk.UriLauncher.new(uri).launch(self, None, None)
+
+
+class App(Adw.Application):
+    def __init__(self):
+        super().__init__(application_id=APP_ID)
+
+    def do_activate(self):
+        # Opening it again brings the window forward instead of adding another.
+        (self.get_active_window() or Window(self)).present()
+
+
+if __name__ == "__main__":
+    GLib.set_application_name("Homebase")
+    raise SystemExit(App().run())

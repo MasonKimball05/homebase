@@ -1,0 +1,40 @@
+{
+  "listen": "127.0.0.1:8090",
+  "log_dir": "logs",
+  "alerts": { "env_file": "homebase.env" },
+  "peers": {
+    "env_file": "peers.env",
+    "me": "mac",
+    "machines": [
+      { "name": "arkans-pc1", "url": "http://arkans-pc1:8090/" }
+    ]
+  },
+  "apps": [
+    {
+      "name": "jobtracker",
+      "title": "Job Tracker",
+      "dir": "${HOME}/apps/jobtracker",
+      "command": "./JobTracker",
+      "args": ["--urls", "http://127.0.0.1:5206"],
+      "env": {
+        "JOBTRACKER_DB": "${HOME}/apps/jobtracker/data/jobs.db",
+        "DOTNET_ROOT": "/opt/homebrew/opt/dotnet/libexec",
+        "Radar__Enabled": "false"
+      },
+      "url": "http://localhost:5206/",
+      "health": "http://127.0.0.1:5206/",
+      "stand_in": { "for": "arkans-pc1", "data": ["data/jobs.db"] }
+    },
+    {
+      "name": "gradtrack",
+      "title": "Gradtrack",
+      "dir": "${HOME}/projects/GitHub/gradtrack",
+      "command": "/opt/homebrew/opt/ruby/bin/ruby",
+      "args": ["bin/serve"],
+      "env": { "RAILS_ENV": "production", "PORT": "8096", "BIND_HOST": "127.0.0.1" },
+      "url": "http://localhost:8096/",
+      "health": "http://127.0.0.1:8096/up",
+      "stand_in": { "for": "arkans-pc1", "data": ["storage/production.sqlite3"] }
+    }
+  ]
+}

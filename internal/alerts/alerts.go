@@ -8,6 +8,7 @@ package alerts
 import (
 	"context"
 	"fmt"
+	"maps"
 	"slices"
 	"strings"
 	"time"
@@ -43,6 +44,17 @@ type Notifier interface {
 	Notify(ctx context.Context, m Message) error
 }
 
+// Problem is something else that needs attention: a failed backup, a full
+// disk, a machine that's gone. Whoever reports it decides when it counts (and
+// waits out short blips); this package tells you once, and again when it's over.
+type Problem struct {
+	Key      string // stays the same for as long as it's the same problem
+	Title    string // "The disk is 93% full"
+	Detail   string
+	Fixed    string // the title once it's gone, e.g. "The disk has room again"
+	Priority string // "urgent" or "high"
+}
+
 type appState struct {
 	lastRestarts int
 	restarts     []time.Time // restart times inside the crash-loop window
@@ -61,6 +73,31 @@ type Watcher struct {
 	summaryDone bool
 	apps        map[string]*appState
 	pending     []Message // not yet delivered; retried next tick
+
+	sources  []func() []Problem
+	problems map[string]Problem // the ones you've been told about
+}
+
+// Also makes the Watcher report these problems too. Call it before Run.
+func (w *Watcher) Also(current func() []Problem) { w.sources = append(w.sources, current) }
+
+// other compares the sources' problems with what was last reported.
+func (w *Watcher) other() {
+	now := map[string]Problem{}
+	for _, src := range w.sources {
+		for _, p := range src() {
+			now[p.Key] = p
+			if _, known := w.problems[p.Key]; !known {
+				w.queue(Message{Title: p.Title + " on " + w.host, Body: p.Detail, Priority: p.Priority, Tags: "warning"})
+			}
+		}
+	}
+	for _, key := range slices.Sorted(maps.Keys(w.problems)) {
+		if _, still := now[key]; !still {
+			w.queue(Message{Title: w.problems[key].Fixed + " on " + w.host, Body: "Was: " + w.problems[key].Title, Priority: "default", Tags: "white_check_mark"})
+		}
+	}
+	w.problems = now
 }
 
 func NewWatcher(statuses func() []supervisor.Status, n Notifier, cfg config.Alerts, host string, logf func(string, ...any)) *Watcher {
@@ -104,6 +141,8 @@ func (w *Watcher) Tick(ctx context.Context) {
 			st = &appState{lastRestarts: s.Restarts}
 			w.apps[s.Name] = st
 		}
+		// A count that went down is a new run of the app (its settings changed).
+		st.lastRestarts = min(st.lastRestarts, s.Restarts)
 		for ; st.lastRestarts < s.Restarts; st.lastRestarts++ {
 			st.restarts = append(st.restarts, now)
 		}
@@ -126,6 +165,7 @@ func (w *Watcher) Tick(ctx context.Context) {
 	if len(changes) > 0 {
 		w.queue(format(changes, w.host))
 	}
+	w.other()
 	if w.cfg.StartupSummary && !w.summaryDone && now.Sub(w.started) >= summaryDelay {
 		w.summaryDone = true
 		w.queue(summary(statuses, w.host))

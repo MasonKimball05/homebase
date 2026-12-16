@@ -37,6 +37,8 @@ func TestMain(m *testing.M) {
 		}))
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
+	case "sleep":
+		time.Sleep(time.Hour)
 	case "crash":
 		fmt.Println("about to crash")
 		os.Exit(3)

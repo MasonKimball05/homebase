@@ -2,6 +2,7 @@ package web
 
 import (
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -134,5 +135,30 @@ func TestChatUsesTheDashboardCheck(t *testing.T) {
 	req.Header.Set("Sec-Fetch-Site", "same-origin")
 	if !f.allowed(req) {
 		t.Error("the dashboard's own request must be allowed")
+	}
+}
+
+func TestExtraPartsAndReload(t *testing.T) {
+	cfg := config.Config{LogDir: t.TempDir(), Apps: []config.App{{Name: "web", Title: "Web", Dir: t.TempDir(), Command: "x"}}}
+	var says error
+	s := New(supervisor.NewManager(cfg)).With("monitor", func() any { return map[string]int{"disks": 2} }, nil).
+		WithReload(func() (supervisor.Changes, error) { return supervisor.Changes{Added: []string{"new"}}, says })
+	h := s.Handler()
+	if body := do(h, "GET", "/api/status", nil).Body.String(); !strings.Contains(body, `"extra":{"monitor":{"disks":2}}`) {
+		t.Errorf("status: %s", body)
+	}
+	if body := do(newServer(t), "GET", "/api/status", nil).Body.String(); strings.Contains(body, "extra") {
+		t.Error("nothing switched on, yet status has extra parts")
+	}
+	ours := map[string]string{"X-Homebase": "1"}
+	for _, c := range []struct {
+		err     error
+		headers map[string]string
+		want    int
+	}{{nil, ours, 200}, {nil, nil, 403}, {errors.New("typo"), ours, 400}, {ErrNeedsRestart, ours, 409}} {
+		says = c.err
+		if rec := do(h, "POST", "/api/reload", c.headers); rec.Code != c.want {
+			t.Errorf("reload with %v: %d, want %d", c.err, rec.Code, c.want)
+		}
 	}
 }

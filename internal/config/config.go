@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 	"time"
 )
@@ -32,7 +33,86 @@ type Config struct {
 	// away from this PC: the local model on a branch, Claude Code reviewing
 	// (and fixing) it. Needs Projects. See internal/away.
 	Away *Away `json:"away,omitempty"`
-	Apps []App `json:"apps"`
+	// Backups, when present, saves each app's "backup" paths every night. See internal/backup.
+	Backups *Backups `json:"backups,omitempty"`
+	// Updates, when present, checks apps' repos for new commits and puts an
+	// Update button on the dashboard. See internal/deploy.
+	Updates *Updates `json:"updates,omitempty"`
+	// Peers, when present, are other machines running homebase that this one
+	// watches and can send backups to. See internal/peers.
+	Peers *Peers `json:"peers,omitempty"`
+	// Monitor, when present, watches disk space and temperature. See internal/resources.
+	Monitor *Monitor `json:"monitor,omitempty"`
+	Apps    []App    `json:"apps"`
+}
+
+// Backups says when and where. What to save is each app's own "backup" list.
+type Backups struct {
+	// Dir holds the backups, one folder per app. Default "backups", next to
+	// the config. It must not be inside anything that's backed up.
+	Dir string `json:"dir"`
+	// At is when, in this machine's time. Default "03:30".
+	At string `json:"at"`
+	// KeepDays: older backups are deleted, but never an app's newest. Default 14.
+	KeepDays int `json:"keep_days"`
+	// CopyTo are folders that get a second copy, e.g. on another drive.
+	CopyTo []string `json:"copy_to,omitempty"`
+	// CopyToPeers are names from peers.machines that get a second copy. They
+	// need accept_backups in their own config.
+	CopyToPeers []string `json:"copy_to_peers,omitempty"`
+	// AcceptBackups lets peers (with the shared token) leave their copies
+	// here, in Dir/from-<machine>.
+	AcceptBackups bool `json:"accept_backups,omitempty"`
+}
+
+// Updates checks each app's "source" repo for commits it isn't running yet.
+type Updates struct {
+	CheckEveryMin int `json:"check_every_min"` // default 30
+}
+
+func (u Updates) CheckEvery() time.Duration { return time.Duration(u.CheckEveryMin) * time.Minute }
+
+// Peers are the other machines running homebase.
+type Peers struct {
+	// EnvFile holds PEER_TOKEN, the same on every machine: it's what lets one
+	// leave backups on another. Only needed for that.
+	EnvFile string `json:"env_file,omitempty"`
+	// Me is this machine's own name, as the others know it. Default: its
+	// hostname, which on a laptop can change from network to network.
+	Me       string `json:"me,omitempty"`
+	Machines []Peer `json:"machines"`
+}
+
+// StandIn lets another machine run an app while this one is away, from the
+// latest copy of its data, and hand the data back afterwards. The app's home
+// names who may (By); the machine standing in says for whom (For). Both list
+// the app's data, in the same order. See internal/standin.
+type StandIn struct {
+	By  string `json:"by,omitempty"`  // at home: the one machine that may stand in
+	For string `json:"for,omitempty"` // on the stand-in: the app's home, from peers.machines
+	// Data is what the app writes: files or folders, relative to its dir.
+	// Only this is copied, so leave out secrets and anything rebuilt.
+	Data []string `json:"data"`
+	// AfterMin: on the stand-in, how long its home must be gone first.
+	// Default 10, at least 3 (see Home.Prepare).
+	AfterMin int `json:"after_min,omitempty"`
+}
+
+type Peer struct {
+	Name string `json:"name"` // lowercase letters, digits and dashes
+	URL  string `json:"url"`  // its dashboard, e.g. http://mini:8090/
+	// AlertAfterMin sends a notification once it hasn't answered for this
+	// long. 0 only shows it on the dashboard: for a PC that's often off.
+	AlertAfterMin int `json:"alert_after_min"`
+}
+
+// Monitor adds disk space and temperature to the dashboard, with alerts.
+type Monitor struct {
+	// Disks: folders whose disks to watch besides the ones homebase and its
+	// backups are on.
+	Disks            []string `json:"disks,omitempty"`
+	DiskAlertPercent int      `json:"disk_alert_percent"` // default 90
+	TempAlertC       int      `json:"temp_alert_c"`       // processor, for 5 minutes; default 90
 }
 
 // Away configures the task queue (internal/away). Paths are on this PC.
@@ -156,7 +236,7 @@ type App struct {
 	Title string `json:"title"`
 
 	// What to run. Command may be a path relative to Dir. ${HOME} and other
-	// ${VAR}s are expanded here, in EnvFile and in Source (see expandApp).
+	// ${VAR}s are expanded here, in Env, EnvFile and Source (see expandApp).
 	Dir     string   `json:"dir"`
 	Command string   `json:"command"`
 	Args    []string `json:"args"`
@@ -201,6 +281,12 @@ type App struct {
 	// Source is optional: where the app's code lives and how to build it.
 	// homebase itself never runs this; scripts/update.ps1 and update.sh do.
 	Source *Source `json:"source,omitempty"`
+
+	// Backup lists the files and folders to save each night (relative to Dir
+	// unless absolute). SQLite databases are copied safely while in use.
+	Backup []string `json:"backup,omitempty"`
+
+	StandIn *StandIn `json:"stand_in,omitempty"`
 
 	// Timings, in seconds. Zero means use the default.
 	HealthIntervalSec int `json:"health_interval_sec"`
@@ -290,6 +376,27 @@ func Parse(data []byte, baseDir string) (Config, error) {
 		}
 	}
 
+	if err := parsePeers(cfg.Peers, baseDir); err != nil {
+		return Config{}, err
+	}
+	if err := parseBackups(&cfg, baseDir); err != nil {
+		return Config{}, err
+	}
+	if u := cfg.Updates; u != nil && u.CheckEveryMin <= 0 {
+		u.CheckEveryMin = 30
+	}
+	if m := cfg.Monitor; m != nil {
+		if m.DiskAlertPercent <= 0 || m.DiskAlertPercent > 100 {
+			m.DiskAlertPercent = 90
+		}
+		if m.TempAlertC <= 0 {
+			m.TempAlertC = 90
+		}
+		if err := expandPaths(baseDir, m.Disks); err != nil {
+			return Config{}, fmt.Errorf("monitor.disks: %w", err)
+		}
+	}
+
 	seen := map[string]bool{}
 	for i := range cfg.Apps {
 		a := &cfg.Apps[i]
@@ -340,6 +447,20 @@ func Parse(data []byte, baseDir string) (Config, error) {
 			}
 			src.RepoDir = resolve(baseDir, src.RepoDir)
 		}
+		if len(a.Backup) > 0 {
+			if cfg.Backups == nil {
+				return Config{}, fmt.Errorf("app %q: backup needs a \"backups\" section", a.Name)
+			}
+			for j, p := range a.Backup {
+				a.Backup[j] = resolve(a.Dir, p)
+				if inside(cfg.Backups.Dir, a.Backup[j]) {
+					return Config{}, fmt.Errorf("app %q: backup %q contains the backups folder itself", a.Name, p)
+				}
+			}
+		}
+		if err := parseStandIn(a, cfg.Peers); err != nil {
+			return Config{}, fmt.Errorf("app %q: stand_in: %w", a.Name, err)
+		}
 		if a.LogFile != "" {
 			a.LogFile = resolve(baseDir, os.ExpandEnv(a.LogFile))
 		}
@@ -368,6 +489,115 @@ func Parse(data []byte, baseDir string) (Config, error) {
 	return cfg, nil
 }
 
+func parsePeers(p *Peers, baseDir string) error {
+	if p == nil {
+		return nil
+	}
+	if err := expand(&p.EnvFile); err != nil {
+		return fmt.Errorf("peers.env_file: %w", err)
+	}
+	if p.EnvFile != "" {
+		p.EnvFile = resolve(baseDir, p.EnvFile)
+	}
+	if p.Me != "" && !nameRe.MatchString(p.Me) {
+		return fmt.Errorf("peers.me must be lowercase letters, digits and dashes")
+	}
+	seen := map[string]bool{}
+	for i := range p.Machines {
+		m := &p.Machines[i]
+		if !nameRe.MatchString(m.Name) || seen[m.Name] {
+			return fmt.Errorf("peers: name %q must be lowercase letters, digits and dashes, and used once", m.Name)
+		}
+		seen[m.Name] = true
+		u, err := url.Parse(m.URL)
+		if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+			return fmt.Errorf("peer %q: url must be its dashboard's address, like http://mini:8090/", m.Name)
+		}
+		m.URL = strings.TrimRight(m.URL, "/") + "/"
+	}
+	return nil
+}
+
+func parseStandIn(a *App, peers *Peers) error {
+	s := a.StandIn
+	if s == nil {
+		return nil
+	}
+	switch {
+	case (s.By == "") == (s.For == ""):
+		return fmt.Errorf("needs either \"by\" (at the app's home) or \"for\" (on the machine standing in)")
+	case len(s.Data) == 0:
+		return fmt.Errorf("needs \"data\": the files or folders the app writes")
+	case peers == nil || peers.EnvFile == "":
+		return fmt.Errorf("needs peers.env_file (it holds PEER_TOKEN)")
+	case s.For != "" && !slices.ContainsFunc(peers.Machines, func(p Peer) bool { return p.Name == s.For }):
+		return fmt.Errorf("%q isn't in peers.machines", s.For)
+	case s.For != "" && a.Autostart:
+		return fmt.Errorf("it runs only while %s is away, so autostart must be off", s.For)
+	}
+	if s.AfterMin == 0 {
+		s.AfterMin = 10
+	}
+	if s.AfterMin < 3 {
+		return fmt.Errorf("after_min must be at least 3")
+	}
+	for i := range s.Data {
+		s.Data[i] = resolve(a.Dir, s.Data[i])
+	}
+	return nil
+}
+
+func parseBackups(cfg *Config, baseDir string) error {
+	b := cfg.Backups
+	if b == nil {
+		return nil
+	}
+	if b.Dir == "" {
+		b.Dir = "backups"
+	}
+	if err := expand(&b.Dir); err != nil {
+		return fmt.Errorf("backups.dir: %w", err)
+	}
+	b.Dir = resolve(baseDir, b.Dir)
+	if err := expandPaths(baseDir, b.CopyTo); err != nil {
+		return fmt.Errorf("backups.copy_to: %w", err)
+	}
+	if b.At == "" {
+		b.At = "03:30"
+	}
+	if _, err := time.Parse("15:04", b.At); err != nil {
+		return fmt.Errorf("backups.at must be a time like 03:30")
+	}
+	if b.KeepDays <= 0 {
+		b.KeepDays = 14
+	}
+	if (len(b.CopyToPeers) > 0 || b.AcceptBackups) && (cfg.Peers == nil || cfg.Peers.EnvFile == "") {
+		return fmt.Errorf("backups: sharing them with other machines needs peers.env_file (it holds PEER_TOKEN)")
+	}
+	for _, name := range b.CopyToPeers {
+		if !slices.ContainsFunc(cfg.Peers.Machines, func(p Peer) bool { return p.Name == name }) {
+			return fmt.Errorf("backups.copy_to_peers: %q isn't in peers.machines", name)
+		}
+	}
+	return nil
+}
+
+func expandPaths(baseDir string, paths []string) error {
+	for i := range paths {
+		if err := expand(&paths[i]); err != nil {
+			return err
+		}
+		paths[i] = resolve(baseDir, paths[i])
+	}
+	return nil
+}
+
+// inside reports whether path is dir itself or somewhere under it.
+func inside(path, dir string) bool {
+	rel, err := filepath.Rel(dir, path)
+	return err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))
+}
+
 var varRe = regexp.MustCompile(`\$\{(\w+)\}`)
 
 // expand replaces each ${VAR} in s from homebase's own environment. Only that
@@ -394,6 +624,20 @@ func expand(s *string) error {
 // and doesn't expand, so keep to plain paths on Windows.)
 func expandApp(a *App) error {
 	fields := []*string{&a.Dir, &a.Command, &a.EnvFile}
+	if a.StandIn != nil {
+		for i := range a.StandIn.Data {
+			fields = append(fields, &a.StandIn.Data[i])
+		}
+	}
+	for k, v := range a.Env {
+		if err := expand(&v); err != nil {
+			return err
+		}
+		a.Env[k] = v
+	}
+	for i := range a.Backup {
+		fields = append(fields, &a.Backup[i])
+	}
 	for i := range a.Args {
 		fields = append(fields, &a.Args[i])
 	}

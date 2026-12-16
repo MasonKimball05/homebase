@@ -13,6 +13,7 @@ let logAfter = 0;     // last log seq received
 let logTimer = null;
 const pending = new Set(); // apps with an action in flight
 let usage = null;          // latest CPU/memory readings (absent on macOS)
+let extra = {};            // the optional parts that are on: backups, updates, peers, monitor, standin
 
 async function refresh() {
   try {
@@ -40,15 +41,19 @@ function visualState(app) {
 
 function render(data) {
   usage = data.resources ?? null;
+  extra = data.extra ?? {};
   renderMachine(data);
+  renderPeers();
+  renderTools();
   el("host").textContent = data.host ? `on ${data.host}` : "";
-  const states = data.apps.map(visualState);
+  const own = data.apps.filter((a) => !a.standby); // the rest run on another machine for now
+  const states = own.map(visualState);
   const up = states.filter((s) => s === "running" || s === "external-ok").length;
   const problems = states.filter((s) => ["crashed", "backoff", "unhealthy", "recovering"].includes(s)).length;
   el("summary").textContent =
-    `${up}/${data.apps.length} running` + (problems ? ` · ${problems} need attention` : "") +
+    (own.length || !data.apps.length ? `${up}/${own.length} running` : `Standing by for ${data.apps.length} app${data.apps.length === 1 ? "" : "s"}`) + (problems ? ` · ${problems} need attention` : "") +
     ` · homebase up ${duration(data.uptime_seconds)}`;
-  el("overall").dataset.state = problems ? "crashed" : up === data.apps.length ? "running" : "backoff";
+  el("overall").dataset.state = problems ? "crashed" : up === own.length ? "running" : "backoff";
   document.title = problems ? `(${problems}) homebase` : "homebase";
 
   const grid = el("apps");
@@ -56,7 +61,7 @@ function render(data) {
     grid.innerHTML = "";
     const p = document.createElement("p");
     p.className = "muted";
-    p.textContent = "No apps configured yet. Add one to homebase.json and restart homebase.";
+    p.textContent = "No apps configured yet. Add one to homebase.json, then press Reload config.";
     grid.append(p);
     return;
   }
@@ -68,7 +73,7 @@ function card(app) {
   const state = visualState(app);
   node.querySelector(".dot").dataset.state = state;
   node.querySelector("h2").textContent = app.title;
-  node.querySelector(".state").textContent = LABELS[state] ?? state;
+  node.querySelector(".state").textContent = app.standby && state === "stopped" ? "Standing by" : LABELS[state] ?? state;
 
   const link = node.querySelector(".link");
   if (app.url) {
@@ -85,6 +90,11 @@ function card(app) {
     msg.hidden = false;
   }
 
+  renderStandIn(node.querySelector(".standin"), app);
+  renderUpdate(node.querySelector(".update"), app);
+  renderResponse(node.querySelector(".response"), app.response_ms ?? []);
+
+  const saved = extra.backups?.apps?.[app.name];
   const facts = [
     ["Uptime", app.started_at ? duration((Date.now() - Date.parse(app.started_at)) / 1000) : "–"],
     ["Response", app.health ? (app.health.ok ? `${app.health.latency_ms} ms` : "down") : "–", app.health && !app.health.ok],
@@ -93,6 +103,7 @@ function card(app) {
     ["Restarts", String(app.restarts)],
     ["PID", app.pid ? String(app.pid) : "–"],
     ["Last exit", lastExit(app.last_exit), app.last_exit && !app.last_exit.requested && app.last_exit.code !== 0],
+    ...(saved ? [["Backup", ...backupFact(saved)]] : []),
   ];
   const dl = node.querySelector(".facts");
   for (const [label, value, bad, tip] of facts) {
@@ -107,12 +118,12 @@ function card(app) {
     dl.append(div);
   }
 
-  const busy = pending.has(app.name) || ["starting", "stopping"].includes(app.state);
+  const busy = pending.has(app.name) || extra.updates?.[app.name]?.step || ["starting", "stopping"].includes(app.state);
   const owned = app.pid > 0 || ["backoff", "starting"].includes(app.state);
   const buttons = {
     // An app that normally runs from its own program is already up: Start would only collide with it.
-    start: !busy && !owned && !(app.state === "external" && app.external_ok),
-    restart: !busy && app.state !== "external",
+    start: !busy && !owned && !app.standby && !(app.state === "external" && app.external_ok),
+    restart: !busy && !app.standby && app.state !== "external",
     stop: !busy && (owned || app.state === "backoff"),
   };
   for (const btn of node.querySelectorAll("[data-action]")) {
@@ -142,6 +153,193 @@ async function act(app, action) {
     setTimeout(refresh, 400);
   }
 }
+
+// ---------- standing in, updates, backups, other machines ----------
+
+// An app whose home is another machine (internal/standin).
+function renderStandIn(box, app) {
+  const s = extra.standin?.[app.name];
+  if (!s) return;
+  box.hidden = false;
+  const [head, detail, choices] = [box.querySelector("strong"), box.querySelector("span"), box.querySelector("div")];
+  const copied = s.copy ? `Data copied ${ago(s.copy_at)}.` : "";
+  if (s.conflict) {
+    box.classList.add("failed");
+    head.textContent = "Changed in two places";
+    detail.textContent = `While this machine stood in for ${s.for}, ${s.conflict}. For now ${s.for} is using its own. Which do you want to keep?`;
+    choices.hidden = false;
+    for (const btn of choices.querySelectorAll("button")) {
+      const which = btn.dataset.keep;
+      btn.textContent = which === "here" ? "The one from here" : `The one on ${s.for}`;
+      btn.addEventListener("click", async () => {
+        const [kept, other] = which === "here" ? ["here", s.for] : [s.for, "here"];
+        if (!confirm(`Keep ${app.title}'s data from ${kept}? What was changed on ${other === "here" ? "this machine" : other} won't be in the app. A copy of it stays in homebase's standin folder.`)) return;
+        try {
+          await post(`api/standin/${encodeURIComponent(app.name)}/keep/${which}`);
+        } catch (e) {
+          alert(e.message);
+        }
+        refresh();
+      });
+    }
+  } else if (s.base) {
+    if (s.error) box.classList.add("failed");
+    head.textContent = s.paused ? `Going back to ${s.for}` : `Standing in for ${s.for}`;
+    detail.textContent = s.error || (s.paused ? "Handing its data over." : `Since ${ago(s.since)}. What you change here goes back when ${s.for} does.`);
+  } else if (s.old) {
+    head.textContent = `Not running: ${s.for} is away`;
+    detail.textContent = `This machine wasn't watching when it left, so its copy, from ${ago(s.copy_at)}, may lack your latest changes.`;
+    const [use, other] = choices.querySelectorAll("button");
+    other.hidden = true;
+    choices.hidden = false;
+    use.textContent = "Use this copy";
+    use.addEventListener("click", async () => {
+      if (!confirm(`Start ${app.title} here with its data from ${ago(s.copy_at)}? If you changed it on ${s.for} after that, you'll have to choose between the two later.`)) return;
+      try {
+        await post(`api/standin/${encodeURIComponent(app.name)}/use`);
+      } catch (e) {
+        alert(e.message);
+      }
+      refresh();
+    });
+  } else {
+    head.textContent = `Runs on ${s.for}`;
+    detail.textContent = [s.error || `It starts here by itself if ${s.for} is away.`, copied].filter(Boolean).join(" ");
+    if (s.error && !s.copy) box.classList.add("failed");
+  }
+}
+
+// post presses one of homebase's own buttons; it says what went wrong, if anything did.
+async function post(path) {
+  const res = await fetch(path, { method: "POST", headers: { "X-Homebase": "1" } }).catch(() => null);
+  const body = await res?.json().catch(() => ({}));
+  if (!res?.ok) throw new Error(body?.error || "Homebase didn't answer.");
+  return body;
+}
+
+function renderUpdate(box, app) {
+  const u = extra.updates?.[app.name];
+  const failed = u?.last && !u.last.ok;
+  if (!u || (!u.behind && !u.step && !failed && !u.error)) return;
+  box.hidden = false;
+  const [head, detail] = [box.querySelector("strong"), box.querySelector("span")];
+  const btn = box.querySelector("button");
+  const count = `${u.behind} new commit${u.behind === 1 ? "" : "s"}`;
+  head.textContent = u.step ? `${u.step}…` : failed ? "The last update failed" : u.behind ? count : "Can't check for updates";
+  detail.textContent = u.step ? "Follow along in its logs." : failed ? u.last.message : u.behind ? u.commits[0] : u.error;
+  if (failed && !u.step) box.classList.add("failed");
+  box.title = u.commits.join("\n");
+  btn.disabled = Boolean(u.step);
+  btn.hidden = !u.behind && !u.step;
+  if (failed) btn.textContent = "Try again";
+  btn.addEventListener("click", async () => {
+    const restarts = app.pid > 0 ? " It stops while it builds, then starts again." : "";
+    if (!confirm(`Update ${app.title} with ${count}?${restarts}`)) return;
+    try {
+      await post(`api/updates/${encodeURIComponent(app.name)}/run`);
+      openLogs(app);
+    } catch (e) {
+      alert(e.message);
+    }
+    refresh();
+  });
+}
+
+function backupFact(b) {
+  const copies = Object.entries(b.copies ?? {});
+  const tip = [
+    b.error && `The latest try failed: ${b.error}`,
+    b.file && `${b.file}, ${bytes(b.bytes)}`,
+    ...copies.map(([to, c]) => (c.file === b.file ? `Copied to ${to.replace("@", "")}` : `Not copied to ${to.replace("@", "")} yet${c.error ? `: ${c.error}` : ""}`)),
+  ].filter(Boolean).join("\n");
+  const never = Date.parse(b.last_good) < 0; // Go's zero time
+  return [b.error ? "failed" : never ? "not yet" : ago(b.last_good), Boolean(b.error), tip];
+}
+
+// Response time over the last hours, scaled to its own highest point, with
+// gaps where the app was down.
+function renderResponse(box, ms) {
+  const known = ms.filter((v) => v >= 0);
+  if (known.length < 3) return;
+  box.hidden = false;
+  const top = Math.max(...known, 1);
+  const step = 100 / (ms.length - 1);
+  let pen = "M";
+  let path = "";
+  ms.forEach((v, i) => {
+    if (v < 0) return (pen = "M");
+    path += `${pen}${(i * step).toFixed(2)},${(28 - (v / top) * 25).toFixed(2)}`;
+    // A lone reading between two gaps still needs to be seen.
+    if (pen === "M" && !(ms[i + 1] >= 0)) path += "h0.6";
+    pen = "L";
+  });
+  box.querySelector("path").setAttribute("d", path);
+  const usual = [...known].sort((a, b) => a - b)[Math.floor(known.length / 2)];
+  const text = `Usually ${usual} ms, highest ${top} ms · last ${duration(ms.length * 300)}`;
+  box.querySelector("svg").setAttribute("aria-label", `Response time. ${text}`);
+  box.querySelector(".meter-sub").textContent = text;
+}
+
+function renderPeers() {
+  const machines = extra.peers ?? [];
+  el("peers").hidden = machines.length === 0;
+  el("peers").replaceChildren(...machines.map((m) => {
+    const a = document.createElement("a");
+    a.href = m.url;
+    a.target = "_blank";
+    a.rel = "noopener noreferrer";
+    const dot = document.createElement("span");
+    dot.className = "dot";
+    dot.dataset.state = !m.checked ? "" : m.up ? (m.running === m.apps ? "running" : "unhealthy") : "crashed";
+    const name = document.createElement("strong");
+    name.textContent = m.name;
+    const what = document.createElement("span");
+    what.className = "muted";
+    what.textContent = !m.checked ? "checking…" : m.up ? `${m.running}/${m.apps} running` : m.last_seen ? `not answering, last seen ${ago(m.last_seen)}` : "not answering";
+    if (m.error) a.title = m.error;
+    a.append(dot, name, what);
+    return a;
+  }));
+}
+
+function renderTools() {
+  el("tool-backup").hidden = !extra.backups;
+  el("tool-updates").hidden = !extra.updates;
+  if (extra.backups) {
+    el("tool-backup").disabled = extra.backups.running;
+    el("tool-backup").textContent = extra.backups.running ? "Backing up…" : "Back up now";
+    el("tool-backup").title = `Runs by itself every night at ${extra.backups.at}.`;
+  }
+}
+
+// tool wires one of the buttons under the apps: run it, then say what happened.
+function tool(id, run) {
+  el(id).addEventListener("click", async () => {
+    el(id).disabled = true;
+    el("tools-note").textContent = "";
+    try {
+      el("tools-note").textContent = await run();
+    } catch (e) {
+      el("tools-note").textContent = e.message;
+    } finally {
+      el(id).disabled = false;
+      refresh();
+    }
+  });
+}
+tool("tool-backup", async () => (await post("api/backups/run"), "Backing up. Each app's card shows when it's done."));
+tool("tool-updates", async () => {
+  const all = Object.values(await post("api/updates/check"));
+  const [behind, unknown] = [all.filter((u) => u.behind).length, all.filter((u) => u.error).length];
+  const say = [behind && `${behind} app${behind === 1 ? " has" : "s have"} new commits.`, unknown && `Couldn't check ${unknown}; see ${unknown === 1 ? "its card" : "their cards"}.`].filter(Boolean);
+  return say.join(" ") || "Every app is up to date.";
+});
+tool("tool-reload", async () => {
+  const ch = await post("api/reload");
+  const did = [["started", ch.added], ["stopped", ch.removed], ["restarted", ch.restarted]]
+    .filter(([, names]) => names.length).map(([what, names]) => `${what} ${names.join(", ")}`);
+  return did.length ? `Config reloaded: ${did.join("; ")}.` : "Config reloaded. No app needed a restart.";
+});
 
 // ---------- logs ----------
 
@@ -209,12 +407,15 @@ function memoryText(app) {
 
 function renderMachine(data) {
   const r = data.resources;
+  renderDisks();
   el("machine").hidden = !r;
   if (!r) return;
 
   const memPct = r.mem_total_bytes ? (r.mem_used_bytes / r.mem_total_bytes) * 100 : 0;
   el("cpu-value").textContent = `${Math.round(r.cpu_percent)}%`;
-  el("cpu-sub").textContent = `${r.cores} logical processors · last 5 minutes`;
+  const temp = extra.monitor?.temp_c;
+  el("cpu-sub").textContent = `${r.cores} logical processors · ${temp ? `${temp} °C · ` : ""}last 5 minutes`;
+  el("cpu-sub").classList.toggle("bad", Boolean(extra.monitor?.hot));
   el("mem-value").textContent = `${bytes(r.mem_used_bytes)} / ${bytes(r.mem_total_bytes)}`;
   el("mem-sub").textContent = `${Math.round(memPct)}% in use · last 5 minutes`;
   sparkline(el("cpu-spark"), r.history.map((p) => p.cpu_percent));
@@ -243,6 +444,28 @@ function renderMachine(data) {
     ...rows.map((x) => tr(x.app.title, x.u.cpu_percent, x.u.memory_bytes)),
     tr("Everything else", Math.max(0, r.cpu_percent - appCPU), Math.max(0, r.mem_used_bytes - appMem), "other"),
   );
+}
+
+function renderDisks() {
+  const disks = extra.monitor?.disks ?? [];
+  el("disks").hidden = disks.length === 0;
+  el("disks").replaceChildren(...disks.map((d) => {
+    const row = document.createElement("div");
+    row.className = d.full ? "disk full" : "disk";
+    const name = document.createElement("span");
+    name.className = "disk-name";
+    name.textContent = `Disk ${d.name}`;
+    const bar = document.createElement("span");
+    bar.className = "disk-bar";
+    const fill = document.createElement("span");
+    fill.style.width = `${Math.min(d.percent, 100)}%`;
+    bar.append(fill);
+    const text = document.createElement("span");
+    text.className = "disk-text";
+    text.textContent = `${bytes(d.total_bytes - d.used_bytes)} free of ${bytes(d.total_bytes)}`;
+    row.append(name, bar, text);
+    return row;
+  }));
 }
 
 // Draw a 0-100 series into an SVG with a .spark-line polyline and a

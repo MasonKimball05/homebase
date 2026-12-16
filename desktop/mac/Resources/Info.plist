@@ -1,0 +1,54 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>CFBundleIdentifier</key>
+	<string>com.masonkimball.Homebase</string>
+	<key>CFBundleName</key>
+	<string>Homebase</string>
+	<key>CFBundleDisplayName</key>
+	<string>Homebase</string>
+	<key>CFBundleExecutable</key>
+	<string>Homebase</string>
+	<key>CFBundleIconFile</key>
+	<string>Homebase</string>
+	<key>CFBundlePackageType</key>
+	<string>APPL</string>
+	<key>CFBundleShortVersionString</key>
+	<string>1.0</string>
+	<key>CFBundleVersion</key>
+	<string>1</string>
+	<key>LSMinimumSystemVersion</key>
+	<string>26.0</string>
+	<key>LSApplicationCategoryType</key>
+	<string>public.app-category.developer-tools</string>
+	<!-- It watches with its window closed, which macOS would otherwise take to
+	     mean it can be quit. -->
+	<key>NSSupportsAutomaticTermination</key>
+	<false/>
+	<key>NSSupportsSuddenTermination</key>
+	<false/>
+	<!-- homebase is plain HTTP inside Tailscale, which encrypts it. This allows
+	     short names like arkans-pc1 and full Tailscale names; anything else
+	     still has to be HTTPS. -->
+	<key>NSAppTransportSecurity</key>
+	<dict>
+		<key>NSAllowsLocalNetworking</key>
+		<true/>
+		<key>NSExceptionDomains</key>
+		<dict>
+			<key>ts.net</key>
+			<dict>
+				<key>NSIncludesSubdomains</key>
+				<true/>
+				<key>NSExceptionAllowsInsecureHTTPLoads</key>
+				<true/>
+			</dict>
+		</dict>
+	</dict>
+	<key>NSLocalNetworkUsageDescription</key>
+	<string>Homebase shows the dashboards of your own machines.</string>
+	<key>NSHumanReadableCopyright</key>
+	<string>© 2026 Mason Kimball</string>
+</dict>
+</plist>

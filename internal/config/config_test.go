@@ -144,3 +144,60 @@ func TestExpandsVariables(t *testing.T) {
 		t.Errorf("an unset variable should be an error naming it, got %v", err)
 	}
 }
+
+func TestNewSections(t *testing.T) {
+	base := t.TempDir()
+	parse := func(s string) (Config, error) { return Parse([]byte(s), base) }
+	cfg, err := parse(`{"backups":{},"updates":{},"monitor":{},"apps":[{"name":"web","dir":"web","command":"x","backup":["data","/abs"]}]}`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b := cfg.Backups
+	if b.Dir != filepath.Join(base, "backups") || b.At != "03:30" || b.KeepDays != 14 || cfg.Updates.CheckEveryMin != 30 || cfg.Monitor.DiskAlertPercent != 90 {
+		t.Errorf("defaults: %+v, %+v, %+v", b, cfg.Updates, cfg.Monitor)
+	}
+	if cfg.Apps[0].Backup[0] != filepath.Join(base, "web", "data") {
+		t.Errorf("backup paths are relative to the app's dir: %v", cfg.Apps[0].Backup)
+	}
+	for what, s := range map[string]string{
+		"needs a \"backups\" section":      `{"apps":[{"name":"web","dir":"web","command":"x","backup":["data"]}]}`,
+		"contains the backups folder":      `{"backups":{},"apps":[{"name":"web","dir":".","command":"x","backup":["."]}]}`,
+		"must be a time":                   `{"backups":{"at":"3am"}}`,
+		"needs peers.env_file":             `{"backups":{"accept_backups":true}}`,
+		"isn't in peers.machines":          `{"peers":{"env_file":"p.env","machines":[]},"backups":{"copy_to_peers":["mini"]}}`,
+		"must be its dashboard's address":  `{"peers":{"machines":[{"name":"mini","url":"mini"}]}}`,
+		"lowercase letters, digits and da": `{"peers":{"machines":[{"name":"My PC","url":"http://x/"}]}}`,
+	} {
+		if _, err := parse(s); err == nil || !strings.Contains(err.Error(), what) {
+			t.Errorf("want an error saying %q, got %v", what, err)
+		}
+	}
+}
+
+func TestStandIn(t *testing.T) {
+	base := t.TempDir()
+	conf := func(app string) (Config, error) {
+		return Parse([]byte(`{"peers":{"env_file":"p.env","me":"mac","machines":[{"name":"pc","url":"http://pc:8090/"}]},"apps":[{"name":"web","dir":"web","command":"x",`+app+`}]}`), base)
+	}
+	cfg, err := conf(`"stand_in":{"for":"pc","data":["data/x.db"]}`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if s := cfg.Apps[0].StandIn; s.AfterMin != 10 || s.Data[0] != filepath.Join(base, "web", "data", "x.db") {
+		t.Errorf("%+v", s)
+	}
+	for what, app := range map[string]string{
+		"either \"by\"":           `"stand_in":{"data":["x"]}`,
+		"needs \"data\"":          `"stand_in":{"by":"mac"}`,
+		"isn't in peers.machines": `"stand_in":{"for":"mini","data":["x"]}`,
+		"autostart must be off":   `"autostart":true,"stand_in":{"for":"pc","data":["x"]}`,
+		"at least 3":              `"stand_in":{"for":"pc","data":["x"],"after_min":1}`,
+	} {
+		if _, err := conf(app); err == nil || !strings.Contains(err.Error(), what) {
+			t.Errorf("want an error saying %q, got %v", what, err)
+		}
+	}
+	if _, err := Parse([]byte(`{"apps":[{"name":"web","dir":"web","command":"x","stand_in":{"by":"mac","data":["x"]}}]}`), base); err == nil {
+		t.Error("it works without a token")
+	}
+}

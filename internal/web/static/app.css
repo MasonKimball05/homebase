@@ -33,6 +33,7 @@
 }
 
 * { box-sizing: border-box; }
+[hidden] { display: none !important; }
 body { margin: 0; background: var(--bg); color: var(--text); font: 14px/1.5 -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif; -webkit-text-size-adjust: 100%; text-size-adjust: 100%; }
 .muted { color: var(--muted); }
 
@@ -93,6 +94,35 @@ main { max-width: 1200px; margin: 0 auto; padding: 24px; }
 .usage tr:last-child td { border-bottom: none; }
 .usage .num { text-align: right; font-variant-numeric: tabular-nums; }
 .usage .other td { color: var(--muted); }
+.meter-sub.bad { color: var(--bad); font-weight: 600; }
+
+/* disks (the "monitor" section of the config) */
+.disks { display: grid; grid-template-columns: auto 1fr auto; align-items: center; gap: 6px 12px; font-size: 13px; }
+.disk { display: contents; }
+.disk-name { font-weight: 600; overflow-wrap: anywhere; }
+.disk-bar { height: 8px; border-radius: 4px; background: var(--surface-2); overflow: hidden; }
+.disk-bar span { display: block; height: 100%; background: var(--accent); }
+.disk-text { color: var(--muted); font-variant-numeric: tabular-nums; }
+.disk.full .disk-bar span { background: var(--bad); }
+.disk.full .disk-text { color: var(--bad); font-weight: 600; }
+
+/* other machines running homebase */
+.peers { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 16px; }
+.peers a { display: flex; align-items: center; gap: 8px; padding: 8px 12px; border: 1px solid var(--border); border-radius: 10px; background: var(--surface); color: var(--text); text-decoration: none; font-size: 13px; }
+.peers a:hover strong { text-decoration: underline; }
+
+/* an app's update and response times */
+.update { display: flex; align-items: center; gap: 12px; padding: 8px 10px; border-radius: 8px; background: color-mix(in srgb, var(--accent) 12%, var(--surface)); font-size: 13px; }
+.standin { display: flex; flex-direction: column; gap: 2px; padding: 8px 10px; border-radius: 8px; background: color-mix(in srgb, var(--accent) 12%, var(--surface)); font-size: 13px; overflow-wrap: anywhere; }
+.standin.failed { background: color-mix(in srgb, var(--bad) 12%, var(--surface)); }
+.standin > div:not([hidden]) { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 8px; }
+.update-text { flex: 1; min-width: 0; display: flex; flex-direction: column; }
+.update-text span { overflow-wrap: anywhere; display: -webkit-box; -webkit-line-clamp: 3; -webkit-box-orient: vertical; overflow: hidden; }
+.update.failed { background: color-mix(in srgb, var(--bad) 12%, var(--surface)); }
+.response .spark { height: 28px; }
+.response-line { fill: none; stroke: var(--accent); stroke-width: 1.5; vector-effect: non-scaling-stroke; stroke-linejoin: round; stroke-linecap: round; }
+
+.tools { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-top: 16px; font-size: 13px; }
 button {
   font: inherit; font-weight: 550; padding: 6px 12px; border-radius: 8px;
   border: 1px solid var(--border); background: var(--surface); color: var(--text); cursor: pointer;

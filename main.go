@@ -17,6 +17,7 @@ import (
 	"os/exec"
 	"os/signal"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"strings"
 	"syscall"
@@ -25,9 +26,14 @@ import (
 	"github.com/MasonKimball05/homebase/internal/ai"
 	"github.com/MasonKimball05/homebase/internal/alerts"
 	"github.com/MasonKimball05/homebase/internal/away"
+	"github.com/MasonKimball05/homebase/internal/backup"
 	"github.com/MasonKimball05/homebase/internal/config"
+	"github.com/MasonKimball05/homebase/internal/deploy"
+	"github.com/MasonKimball05/homebase/internal/monitor"
+	"github.com/MasonKimball05/homebase/internal/peers"
 	"github.com/MasonKimball05/homebase/internal/projects"
 	"github.com/MasonKimball05/homebase/internal/resources"
+	"github.com/MasonKimball05/homebase/internal/standin"
 	"github.com/MasonKimball05/homebase/internal/supervisor"
 	"github.com/MasonKimball05/homebase/internal/web"
 )
@@ -140,6 +146,18 @@ func checkConfig(path string) error {
 				issues = append(issues, "env file: "+err.Error())
 			}
 		}
+		for _, p := range a.Backup {
+			if _, err := os.Stat(p); err != nil {
+				fmt.Printf("  WARNING %s: there's nothing to back up at %s yet\n", a.Name, p)
+			}
+		}
+		if a.StandIn != nil && a.StandIn.By != "" {
+			for _, p := range a.StandIn.Data {
+				if _, err := os.Stat(p); err != nil {
+					fmt.Printf("  WARNING %s: there's nothing to copy at %s yet, so %s can't stand in\n", a.Name, p, a.StandIn.By)
+				}
+			}
+		}
 		mark := "ok"
 		if len(issues) > 0 {
 			mark = "PROBLEM"
@@ -150,6 +168,10 @@ func checkConfig(path string) error {
 			fmt.Printf("            - %s\n", i)
 		}
 	}
+	if _, err := peerToken(cfg.Peers); err != nil {
+		fmt.Printf("  PROBLEM %v\n", err)
+		problems++
+	}
 	switch ntfy, err := cfg.Alerts.ResolveNtfyURL(); {
 	case err != nil:
 		fmt.Printf("  WARNING alerts: %v (homebase will run without alerts)\n", err)
@@ -159,7 +181,7 @@ func checkConfig(path string) error {
 		fmt.Println("  alerts: on (ntfy)")
 	}
 	if problems > 0 {
-		return fmt.Errorf("%d app(s) have problems", problems)
+		return fmt.Errorf("%d problem(s) in the config", problems)
 	}
 	fmt.Println("config OK")
 	return nil
@@ -208,6 +230,12 @@ func run(configPath string) error {
 	defer stop()
 
 	mgr := supervisor.NewManager(cfg)
+	logf := func(format string, args ...any) { log.Printf(format, args...) }
+	// Before any app starts: some may have to wait for another machine.
+	stand, err := newStandIns(cfg, filepath.Dir(configPath), mgr, logf)
+	if err != nil {
+		return err
+	}
 	appsDone := make(chan struct{})
 	go func() {
 		mgr.Run(ctx)
@@ -226,7 +254,6 @@ func run(configPath string) error {
 
 	// Alerts are optional: a bad or missing alerts config is logged, never
 	// a reason to leave the apps down.
-	logf := func(format string, args ...any) { log.Printf(format, args...) }
 	var notifier alerts.Notifier
 	switch ntfy, err := cfg.Alerts.ResolveNtfyURL(); {
 	case err != nil:
@@ -236,7 +263,7 @@ func run(configPath string) error {
 		logf("alerts: sending to ntfy")
 	}
 	host, _ := os.Hostname()
-	go alerts.NewWatcher(mgr.Statuses, notifier, cfg.Alerts, host, logf).Run(ctx)
+	watcher := alerts.NewWatcher(mgr.Statuses, notifier, cfg.Alerts, host, logf)
 
 	// CPU and memory for the machine and each app (a no-op on macOS).
 	usage := resources.NewSampler(func() map[string]uint32 {
@@ -251,6 +278,12 @@ func run(configPath string) error {
 	go usage.Run(ctx)
 
 	dash := web.New(mgr).WithResources(usage.Latest)
+	dash.WithReload(func() (supervisor.Changes, error) { return reload(configPath, cfg, mgr) })
+	if err := extras(ctx, cfg, filepath.Dir(configPath), host, mgr, dash, watcher, logf); err != nil {
+		return err
+	}
+	stand.run(ctx, dash, watcher)
+	go watcher.Run(ctx)
 	if cfg.AI != nil {
 		// Chat with Ollama's models from the dashboard (and Loom) over Tailscale.
 		proxy, err := ai.New(cfg.AI.Ollama, cfg.AI.DefaultModel)
@@ -335,6 +368,135 @@ func run(configPath string) error {
 	// Don't exit until every app has been stopped.
 	<-appsDone
 	return nil
+}
+
+// peerToken is what lets machines leave backups with each other ("" if they don't).
+func peerToken(p *config.Peers) (string, error) {
+	if p == nil || p.EnvFile == "" {
+		return "", nil
+	}
+	env, err := config.ReadEnvFile(p.EnvFile)
+	if err != nil {
+		return "", fmt.Errorf("peers env file: %w", err)
+	}
+	if len(env["PEER_TOKEN"]) < 20 {
+		return "", fmt.Errorf("%s needs a PEER_TOKEN of at least 20 characters, the same on every machine", p.EnvFile)
+	}
+	return env["PEER_TOKEN"], nil
+}
+
+// standIns is this machine's part in running apps while their home is away:
+// as the home, as the one standing in, or both. See internal/standin.
+type standIns struct {
+	home  *standin.Home
+	guest *standin.Guest
+}
+
+func newStandIns(cfg config.Config, dir string, mgr *supervisor.Manager, logf func(string, ...any)) (standIns, error) {
+	var s standIns
+	if cfg.Peers == nil || cfg.Peers.EnvFile == "" {
+		return s, nil // no token, so no stand-ins (config.Load sees to that)
+	}
+	token, err := peerToken(cfg.Peers)
+	if err != nil {
+		return s, err
+	}
+	me := cfg.Peers.Me
+	if me == "" {
+		host, _ := os.Hostname()
+		me = strings.ToLower(host)
+	}
+	// Always there when there's a token: an app's stand_in can be added while
+	// homebase runs (Reload config).
+	if s.home, err = standin.NewHome(mgr, token, filepath.Join(dir, "standin", "home"), logf); err != nil {
+		return s, err
+	}
+	if s.guest, err = standin.NewGuest(mgr, me, token, cfg.Peers.Machines, filepath.Join(dir, "standin", "guest"), logf); err != nil {
+		return s, err
+	}
+	return s, errors.Join(s.home.Prepare(), s.guest.Prepare())
+}
+
+func (s standIns) run(ctx context.Context, dash *web.Server, watcher *alerts.Watcher) {
+	if s.home == nil {
+		return
+	}
+	go s.home.Run(ctx)
+	go s.guest.Run(ctx)
+	watcher.Also(s.home.Problems)
+	watcher.Also(s.guest.Problems)
+	dash.With("standin", func() any { return s.guest.View() }, s.guest)
+	dash.WithRoutes(s.home)
+	dash.WithStartCheck(s.guest.MayStart)
+}
+
+// extras starts the optional parts, each switched on by its own section of
+// the config, and connects them to the dashboard and the phone alerts.
+func extras(ctx context.Context, cfg config.Config, dir, host string, mgr *supervisor.Manager, dash *web.Server, watcher *alerts.Watcher, logf func(string, ...any)) error {
+	token, err := peerToken(cfg.Peers)
+	if err != nil {
+		return err
+	}
+	if p := cfg.Peers; p != nil {
+		watch := peers.New(p.Machines)
+		go watch.Run(ctx)
+		watcher.Also(watch.Problems)
+		dash.With("peers", func() any { return watch.View() }, nil)
+	}
+
+	var backUpFirst func(context.Context, string) (string, error)
+	if cfg.Backups != nil {
+		var machines []config.Peer
+		if cfg.Peers != nil {
+			machines = cfg.Peers.Machines
+		}
+		saver, err := backup.New(*cfg.Backups, mgr.Configs, host, machines, token, logf)
+		if err != nil {
+			return fmt.Errorf("backups: %w", err)
+		}
+		go saver.Run(ctx)
+		watcher.Also(saver.Problems)
+		dash.With("backups", func() any { return saver.View() }, saver)
+		backUpFirst = saver.App
+	}
+
+	if cfg.Updates != nil {
+		updates := deploy.New(mgr, filepath.Join(dir, "deployed.json"), backUpFirst, logf)
+		go updates.Run(ctx, cfg.Updates.CheckEvery())
+		dash.With("updates", func() any { return updates.View() }, updates)
+	}
+
+	if cfg.Monitor != nil {
+		mon := monitor.New(*cfg.Monitor, func() []string {
+			folders := []string{dir}
+			if cfg.Backups != nil {
+				folders = append(folders, cfg.Backups.Dir)
+			}
+			for _, a := range mgr.Configs() {
+				folders = append(folders, a.Dir)
+			}
+			return folders
+		})
+		go mon.Run(ctx)
+		watcher.Also(mon.Problems)
+		dash.With("monitor", func() any { return mon.View() }, nil)
+	}
+	return nil
+}
+
+// reload switches to the config as it is on disk now, restarting only the
+// apps whose settings changed. Anything else in it is read once, at startup.
+func reload(path string, started config.Config, mgr *supervisor.Manager) (supervisor.Changes, error) {
+	cfg, err := config.Load(path)
+	if err != nil {
+		return supervisor.Changes{}, err
+	}
+	was, now := started, cfg
+	was.Apps, now.Apps = nil, nil
+	if !reflect.DeepEqual(was, now) {
+		return supervisor.Changes{}, web.ErrNeedsRestart
+	}
+	return mgr.Apply(cfg.Apps)
 }
 
 // reportIdle runs in your logon session (Windows only): homebase itself runs

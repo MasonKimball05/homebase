@@ -78,7 +78,7 @@ type Commit struct {
 const listFor = 4 * time.Second
 
 func New(roots []string) *Browser {
-	return &Browser{roots: roots, git: runGit, gitAction: runGitAction}
+	return &Browser{roots: roots, git: runGit, gitAction: RunGitAction}
 }
 
 // Register adds the routes. The GETs change nothing; the git buttons

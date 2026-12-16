@@ -3,6 +3,7 @@ package supervisor
 import (
 	"bytes"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"sync"
@@ -131,6 +132,13 @@ func (w *lineWriter) Write(p []byte) (int, error) {
 		w.pending = nil
 	}
 	return len(p), nil
+}
+
+// Writer sends another program's output to these logs, line by line (an
+// app's build, say). Call done once it has finished.
+func (l *Logs) Writer(stream string) (w io.Writer, done func()) {
+	lw := &lineWriter{logs: l, stream: stream}
+	return lw, lw.flush
 }
 
 // flush emits any trailing text without a newline (called when the process exits).

@@ -17,7 +17,12 @@ the two don't know about each other, and each has its own config.
 
 ## Setting up the machine
 
-1. Install **Ubuntu Server 26.04 LTS** and tick "Install OpenSSH server".
+1. Install Ubuntu 26.04 LTS:
+   - **Desktop**, if it'll have a screen: you get the [Homebase app](#the-homebase-app).
+     Let the Mac in with `sudo apt install openssh-server`, and stop the machine
+     going to sleep, which would take your apps down with it:
+     `sudo systemctl mask sleep.target suspend.target hibernate.target`
+   - **Server**, if it won't. Tick "Install OpenSSH server".
 2. In its BIOS, set it to power on by itself after a power cut.
 3. Install [Tailscale](https://tailscale.com/download/linux), then `sudo tailscale up`.
 4. Install the tools, and [Go](https://go.dev/doc/install) from go.dev (the
@@ -65,10 +70,24 @@ systemctl --user status homebase     # or stop, start, restart
 journalctl --user -u homebase -f     # homebase's own log (the apps' are on the dashboard)
 ```
 
+## The Homebase app
+
+On a machine with a desktop, the install script also adds **Homebase** to the
+app menu: the dashboard in its own window, with your apps' links opening in
+the browser. It's a window onto the service, not the service itself, so
+closing it stops nothing. Its menu can restart or stop Homebase (and every app
+with it), and if Homebase isn't running, it offers to start it.
+
+It's one Python file, `desktop/linux/homebase-app`, using the GTK libraries
+Ubuntu's desktop comes with, so there's nothing to build. `make update
+APP=homebase HOST=mini` updates it too. If you add a desktop later, run
+`scripts/install-linux-app.sh`.
+
 ## Adding an app
 
 Add it to `deploy/homebase.linux.json`, push, and run
-`make update APP=homebase HOST=mini`. As on Windows, the file in the repo is
+`make update APP=homebase HOST=mini`. If only the app list changed, the other
+apps keep running through it. As on Windows, the file in the repo is
 the one that counts: the update copies it over the one on the machine.
 
 ```jsonc
@@ -83,6 +102,7 @@ the one that counts: the update copies it over the one on the machine.
   "url": "http://mini:8484/",
   "health": "http://127.0.0.1:8484/api/status",
   "autostart": true,
+  "backup": ["sentinel-state.json"],
   "source": {
     "repo_dir": "${HOME}/projects/go-sentinel",
     "build": ["go", "build", "-o", "${HOME}/apps/sentinel/sentinel", "."]
@@ -93,6 +113,9 @@ the one that counts: the update copies it over the one on the machine.
 `${HOME}` (or any `${VAR}`) works in `dir`, `command`, `args`, `env_file` and
 `source`. Build the app once by hand first: the update refuses a config whose
 programs or folders don't exist yet.
+
+`backup` is what to save each night, relative to `dir` ([README](../README.md#backups)).
+Leave it out for an app with nothing worth keeping.
 
 A new app's programs must be on the service's `PATH`, which is spelled out in
 `deploy/homebase.service` (a service doesn't read your `.profile`).
@@ -114,6 +137,7 @@ None of these have been tried on Linux yet. Copy each one's data folder and
 
 ## What's different from Windows
 
+- The processor's temperature shows here; Windows only tells administrators.
 - Away's "when idle" mode needs the idle reporter, which is Windows-only. The
   On and Off modes don't.
 - Stopping an app asks first (SIGTERM) and forces it only after

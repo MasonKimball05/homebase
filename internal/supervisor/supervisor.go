@@ -69,6 +69,14 @@ type Status struct {
 	NextRestartAt *time.Time `json:"next_restart_at,omitempty"`
 	Autostart     bool       `json:"autostart"`
 	ExternalOK    bool       `json:"external_ok,omitempty"` // running outside homebase is normal for it
+	// Standby: it runs on another machine, and here only while that one is
+	// away (internal/standin). Being stopped is what it should be.
+	Standby bool `json:"standby,omitempty"`
+	// Attention: it needs you to decide something, whatever state it's in.
+	Attention string `json:"attention,omitempty"`
+	// ResponseMs is the health check's average time in each of the last
+	// 5-minute stretches, oldest first; -1 where it was down or not checked.
+	ResponseMs []int64 `json:"response_ms,omitempty"`
 }
 
 type action int
@@ -81,6 +89,11 @@ const (
 	actExternalGone // the externally-run copy stopped answering
 	actYield        // the app's own launcher (cfg.YieldTo) just started
 )
+
+type command struct {
+	act  action
+	seen chan struct{} // closed once it's been acted on, if anyone's waiting
+}
 
 // Settings that tests shrink so they don't have to wait for real delays.
 type timing struct {
@@ -101,22 +114,25 @@ var defaultTiming = timing{backoffBase: time.Second, backoffMax: time.Minute, st
 type App struct {
 	cfg    config.App
 	Logs   *Logs
-	cmds   chan action
+	cmds   chan command
 	kick   chan struct{} // wakes the health checker right after a start
 	client *http.Client
 	timing timing
 	// running reports whether a process with this name exists (tests swap it).
 	running func(name string) bool
+	hold    bool // don't autostart: it was stopped by hand before its settings changed
+	resume  bool // start it though autostart is off: it was running before they changed
 
-	mu sync.RWMutex // guards st
-	st Status
+	mu   sync.RWMutex // guards st and hist
+	st   Status
+	hist history
 }
 
 func NewApp(cfg config.App, logDir string) *App {
 	return &App{
 		cfg:  cfg,
 		Logs: NewLogs(filepath.Join(logDir, cfg.Name+".log"), 500, 5<<20),
-		cmds: make(chan action, 8),
+		cmds: make(chan command, 8),
 		kick: make(chan struct{}, 1),
 		client: &http.Client{
 			Timeout: 5 * time.Second,
@@ -156,6 +172,7 @@ func (a *App) Status() Status {
 		h := *s.Health
 		s.Health = &h
 	}
+	s.ResponseMs = a.hist.values(time.Now())
 	return s
 }
 
@@ -164,6 +181,15 @@ func (a *App) update(f func(s *Status)) {
 	defer a.mu.Unlock()
 	f(&a.st)
 }
+
+// SetStandby marks an app that runs on another machine for now, and says what
+// needs deciding about it, if anything.
+func (a *App) SetStandby(on bool, attention string) {
+	a.update(func(s *Status) { s.Standby, s.Attention = on, attention })
+}
+
+// SetMessage explains on its card why a stopped app is waiting.
+func (a *App) SetMessage(m string) { a.update(func(s *Status) { s.Message = m }) }
 
 // Do queues "start", "stop" or "restart". It never blocks the caller.
 func (a *App) Do(name string) error {
@@ -175,10 +201,42 @@ func (a *App) Do(name string) error {
 		return errors.New("this copy wasn't started by homebase, so homebase can't stop it; stop it where it was started (e.g. its old scheduled task)")
 	}
 	select {
-	case a.cmds <- act:
+	case a.cmds <- command{act: act}:
 		return nil
 	default:
 		return errors.New("busy; try again in a moment")
+	}
+}
+
+// StopAndWait stops the app and returns once it's really not running, with
+// nothing queued before it left to start it again.
+func (a *App) StopAndWait(limit time.Duration) error {
+	if a.Status().State == External {
+		return errors.New("this copy wasn't started by homebase, so homebase can't stop it")
+	}
+	give := time.After(limit)
+	seen := make(chan struct{})
+	select {
+	case a.cmds <- command{actStop, seen}:
+	case <-give:
+		return errors.New("the app is busy")
+	}
+	select {
+	case <-seen:
+	case <-give:
+		return errors.New("the app is busy")
+	}
+	for {
+		if s := a.Status(); s.State == External {
+			return errors.New("another copy of the app is running outside homebase")
+		} else if s.State == Stopped && s.PID == 0 {
+			return nil
+		}
+		select {
+		case <-give:
+			return errors.New("the app wouldn't stop")
+		case <-time.After(50 * time.Millisecond):
+		}
 	}
 }
 
@@ -319,7 +377,7 @@ func (a *App) Run(ctx context.Context) {
 		go a.yieldLoop(hctx)
 	}
 
-	if a.cfg.Autostart {
+	if a.cfg.Autostart && !a.hold || a.resume {
 		want = true
 		start(false)
 	}
@@ -334,7 +392,11 @@ func (a *App) Run(ctx context.Context) {
 		select {
 		case <-ctx.Done():
 			if proc != nil {
-				a.Logs.Sysf("homebase is shutting down; stopping app")
+				why := "homebase is shutting down"
+				if errors.Is(context.Cause(ctx), errConfigChanged) {
+					why = errConfigChanged.Error()
+				}
+				a.Logs.Sysf("%s; stopping app", why)
 				terminate(proc.Process.Pid, a.cfg.StopTimeout(), done)
 				<-exited
 			}
@@ -342,8 +404,8 @@ func (a *App) Run(ctx context.Context) {
 			a.Logs.Close()
 			return
 
-		case act := <-a.cmds:
-			switch act {
+		case cmd := <-a.cmds:
+			switch cmd.act {
 			case actStart:
 				want = true
 				if proc == nil {
@@ -380,6 +442,9 @@ func (a *App) Run(ctx context.Context) {
 					stop()
 					wait("handed over to " + a.cfg.YieldTo)
 				}
+			}
+			if cmd.seen != nil {
+				close(cmd.seen)
 			}
 
 		case <-graceC:
@@ -464,7 +529,7 @@ func (a *App) yieldLoop(ctx context.Context) {
 		now := a.running(a.cfg.YieldTo)
 		if now && !seen {
 			select {
-			case a.cmds <- actYield:
+			case a.cmds <- command{act: actYield}:
 			default:
 			}
 		}
@@ -599,6 +664,9 @@ func (a *App) checkOnce(ctx context.Context) {
 			h.Failures = 1
 		}
 		s.Health = &h
+		if s.State == Running || s.State == External || s.State == Starting && h.OK {
+			a.hist.add(time.Now(), h)
+		}
 		switch {
 		case s.State == Starting && h.OK:
 			s.State = Running
@@ -617,7 +685,7 @@ func (a *App) checkOnce(ctx context.Context) {
 	})
 	if notify >= 0 {
 		select {
-		case a.cmds <- notify:
+		case a.cmds <- command{act: notify}:
 		default:
 		}
 	}

@@ -8,12 +8,13 @@
 # or from the Mac: make update APP=sentinel HOST=<ssh name>
 #
 # An app: git pull in its source.repo_dir, then, with the app stopped, run
-# source.build and start it again. If the build fails, the app is started
-# anyway: the old version beats none.
+# source.build and start it again. If the build fails, the repo is put back to
+# where it was and the app is started anyway: the old version beats none.
 #
 # homebase: build a new binary, check it against deploy/homebase.linux.json,
 # and only then swap both in and restart. If the new one doesn't come up, the
-# previous binary and config are put back.
+# previous binary and config are put back. When only the list of apps changed,
+# there's no restart: homebase reloads it, and the other apps don't notice.
 set -euo pipefail
 
 dir=${HOMEBASE_DIR:-$HOME/apps/homebase}
@@ -50,7 +51,8 @@ update_homebase() {
     pull "$repo"
 
     echo "Building homebase"
-    go build -C "$repo" -trimpath -o "$dir/homebase.new" .
+    # Without the commit stamped into it, the same code gives the same binary.
+    go build -C "$repo" -trimpath -buildvcs=false -o "$dir/homebase.new" .
 
     # Check from the live folder: relative paths in the config mean that one.
     echo "Checking the new build and config"
@@ -60,16 +62,32 @@ update_homebase() {
         die "check failed; homebase was not changed."
     fi
 
+    local service=$HOME/.config/systemd/user/homebase.service
+    if cmp -s "$dir/homebase.new" "$dir/homebase" && cmp -s "$repo/deploy/homebase.service" "$service"; then
+        cp -p "$dir/homebase.json" "$dir/homebase.json.previous"
+        mv "$dir/homebase.json.new" "$dir/homebase.json"
+        if curl -fsS -X POST -H 'X-Homebase: 1' "$url/api/reload" 2>/dev/null; then
+            rm -f "$dir/homebase.new"
+            echo "homebase itself hasn't changed, so it only reloaded its config (above: what that did)."
+            states
+            return
+        fi
+        # It changes more than the apps, or homebase isn't running: restart.
+        cp -p "$dir/homebase.json" "$dir/homebase.json.new"
+        cp -p "$dir/homebase.json.previous" "$dir/homebase.json"
+    fi
+
     echo "Swapping in the new version (apps restart with it)"
     cp -p "$dir/homebase" "$dir/homebase.previous"
     cp -p "$dir/homebase.json" "$dir/homebase.json.previous"
     # Renames, so the running binary is never written to.
     mv "$dir/homebase.new" "$dir/homebase"
     mv "$dir/homebase.json.new" "$dir/homebase.json"
-    cp "$repo/deploy/homebase.service" "$HOME/.config/systemd/user/"
+    cp "$repo/deploy/homebase.service" "$service"
     systemctl --user daemon-reload
     systemctl --user restart homebase || true
     if answers; then
+        if [ -e "$dir/homebase-app" ]; then "$repo/scripts/install-linux-app.sh" || true; fi
         echo "homebase is back:"
         states
         return
@@ -85,11 +103,12 @@ update_homebase() {
 }
 
 update_app() {
-    local app=$1 src=() built=no state
+    local app=$1 src=() built=no state before
     # homebase reads its own config and prints the repo, then the build command.
     "$dir/homebase" -config "$dir/homebase.json" -source "$app" >"$tmp"
     mapfile -d '' src <"$tmp"
 
+    before=$(git -C "${src[0]}" rev-parse HEAD)
     pull "${src[0]}"
     echo "Stopping $app"
     tell "$app" stop
@@ -98,11 +117,21 @@ update_app() {
     echo "Building: ${src[*]:1}"
     if (cd "${src[0]}" && "${src[@]:1}"); then built=yes; fi
 
+    if [ "$built" = yes ]; then
+        # So the dashboard's "new commits" starts from here (if updates are on).
+        curl -fsS -X POST -H 'X-Homebase: 1' "$url/api/updates/$app/built" >/dev/null 2>&1 || true
+    else
+        # Some apps run straight from their repo, so the pull has already
+        # changed them. --keep refuses rather than lose uncommitted changes.
+        echo "The build failed. Putting the repo back to $(git -C "${src[0]}" rev-parse --short "$before")."
+        git -C "${src[0]}" reset --keep --quiet "$before" || echo "That didn't work: check ${src[0]} by hand." >&2
+    fi
+
     echo "Starting $app"
     tell "$app" start
     state=$(wait_for "$app" running crashed backoff)
     [ "$state" = running ] || die "$app is '$state' after the update. Check its logs on the dashboard."
-    [ "$built" = yes ] || die "the build failed, so $app is still on the previous version."
+    [ "$built" = yes ] || die "the build failed; $app is running the version before."
     echo "$app updated and running."
 }
 
